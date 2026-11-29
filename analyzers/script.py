@@ -10,6 +10,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from analyzers.capa_floss import _IPV4_RE, _URL_RE
+from analyzers.lnk import (
+    LNK_CLSID,
+    LNK_MAGIC,
+    MAX_LNK_BYTES,
+    lnk_command_line,
+    lnk_suspicious_reasons,
+    parse_lnk,
+)
 from analyzers.script_deobf import DeobfResult, deobfuscate
 from state import Finding
 
@@ -22,10 +30,6 @@ SCRIPT_SOURCE = "script"
 
 _MAX_IOC_VALUES = 200
 _MAX_REPLACEMENT_RATIO = 0.05
-
-# Windows shell link header magic (bytes 0:4) and the LNK CLSID (bytes 4:20).
-_LNK_MAGIC = b"\x4c\x00\x00\x00"
-_LNK_CLSID = b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
 
 # Non-script containers: never treated as scripts, whatever the extension or DIE hint says.
 _NON_SCRIPT_MAGICS: tuple[bytes, ...] = (
@@ -190,7 +194,7 @@ def detect_script_type(file_path: str, die_info: dict[str, Any] | None = None) -
     if head.startswith(_NON_SCRIPT_MAGICS):
         return None
 
-    if head[:4] == _LNK_MAGIC and head[4:20] == _LNK_CLSID:
+    if head[:4] == LNK_MAGIC and head[4:20] == LNK_CLSID:
         return "lnk"
 
     hint = _die_script_hint(die_info)
@@ -474,20 +478,48 @@ def _deobf_findings(result: DeobfResult, raw_findings: Iterable[Finding]) -> lis
     return findings
 
 
-def analyze_script_file(file_path: str, script_type: str) -> list[Finding]:
-    """Analyzes a script file; returns ``[]`` for LNK or on any error."""
-    if script_type == "lnk":
-        logger.info("[script] lnk parsing not yet supported: %s", file_path)
-        return []
+def _analyze_text(text: str, script_type: str, file_path: str) -> list[Finding]:
+    """Shared combo/IoC/deobfuscation analysis for decoded script text."""
+    findings = script_findings(text, script_type)
+    if _deobf_enabled():
+        result = deobfuscate(text)
+        for note in result.notes:
+            logger.info("[script] deobf note for %s: %s", file_path, note)
+        findings.extend(_deobf_findings(result, findings))
+    return findings
+
+
+def _analyze_lnk_file(file_path: str) -> list[Finding]:
+    """Statically parses a Shell Link file; the target is never executed or resolved."""
     try:
-        text = read_script_text(file_path)
-        findings = script_findings(text, script_type)
-        if _deobf_enabled():
-            result = deobfuscate(text)
-            for note in result.notes:
-                logger.info("[script] deobf note for %s: %s", file_path, note)
-            findings.extend(_deobf_findings(result, findings))
-        return findings
+        raw = _read_prefix(file_path, MAX_LNK_BYTES)
+    except OSError as exc:
+        logger.warning("[script] could not read %s: %s", file_path, exc)
+        return []
+
+    info = parse_lnk(raw)
+    for note in info.notes:
+        logger.info("[script] lnk note for %s: %s", file_path, note)
+
+    findings: list[Finding] = []
+    target = info.env_target or info.target_path or info.relative_path
+    if target:
+        findings.append(_finding("lnk_target", target, 0.5))
+    if info.arguments:
+        findings.append(_finding("lnk_args", info.arguments[:2048], 0.5))
+    findings.extend(_finding("lnk_suspicious", reason, 0.6) for reason in lnk_suspicious_reasons(info))
+
+    text = lnk_command_line(info) + "\n" + info.working_dir + "\n" + info.icon_location + "\n" + info.name
+    findings.extend(_analyze_text(text, "lnk", file_path))
+    return findings
+
+
+def analyze_script_file(file_path: str, script_type: str) -> list[Finding]:
+    """Analyzes a script file (LNK is parsed statically); returns ``[]`` on any error."""
+    try:
+        if script_type == "lnk":
+            return _analyze_lnk_file(file_path)
+        return _analyze_text(read_script_text(file_path), script_type, file_path)
     except Exception as exc:  # noqa: BLE001 - standalone analysis must never crash the caller
         logger.warning("[script] analysis failed for %s: %s", file_path, exc)
         return []
