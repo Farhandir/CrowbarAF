@@ -311,3 +311,87 @@ class TestHeaderArch:
         monkeypatch.setattr(nodes, "run_yara", lambda _p: [])
         out = entry_node(AgentState(file_path=str(path), sample=SampleInfo()))
         assert out["sample"].arch == "mips"
+
+
+class TestUnpackNativeNodeRepair:
+    @staticmethod
+    def _state(path, packer="UPX"):
+        return AgentState(file_path=str(path), sample=SampleInfo(sha256="orig", packer=packer))
+
+    def test_first_attempt_succeeds_skips_repair(self, tmp_path, monkeypatch) -> None:
+        src = tmp_path / "a.exe"
+        src.write_bytes(b"packed")
+        calls = []
+
+        def fake_unpack(s, d):
+            calls.append((s, d))
+            return True
+
+        def repair_boom(*a, **k):
+            raise AssertionError("repair must not be called when upx succeeds")
+
+        monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
+        monkeypatch.setattr(nodes, "repair_upx_elf", repair_boom)
+
+        out = nodes.unpack_native_node(self._state(src))
+
+        assert out == {"file_path": str(src) + ".unpacked"}
+        assert calls == [(str(src), str(src) + ".unpacked")]
+
+    def test_repair_success_returns_path_and_finding(self, tmp_path, monkeypatch) -> None:
+        src = tmp_path / "a.exe"
+        src.write_bytes(b"packed")
+        calls = []
+        repaired_paths = []
+
+        def fake_unpack(s, d):
+            calls.append((s, d))
+            return s != str(src)  # first attempt fails, repaired copy unpacks
+
+        def fake_repair(s, d):
+            repaired_paths.append((s, d))
+            return ["removed 900 trailing bytes"]
+
+        monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
+        monkeypatch.setattr(nodes, "repair_upx_elf", fake_repair)
+
+        out = nodes.unpack_native_node(self._state(src))
+
+        assert out["file_path"] == str(src) + ".unpacked"
+        finding = out["findings"][0]
+        assert (finding.source, finding.kind, finding.confidence) == ("unpack", "upx_tampered", 0.5)
+        assert finding.value == "removed 900 trailing bytes"
+        assert repaired_paths[0][0] == str(src)
+        assert len(calls) == 2
+        assert calls[1][0] == repaired_paths[0][1]
+
+    def test_repair_returns_empty_returns_empty_dict(self, tmp_path, monkeypatch) -> None:
+        calls = []
+
+        def fake_unpack(s, d):
+            calls.append((s, d))
+            return False
+
+        monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
+        monkeypatch.setattr(nodes, "repair_upx_elf", lambda s, d: [])
+
+        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe")) == {}
+        assert len(calls) == 1
+
+    def test_repaired_unpack_failure_returns_empty_dict(self, tmp_path, monkeypatch) -> None:
+        def fake_unpack(s, d):
+            return False
+
+        monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
+        monkeypatch.setattr(nodes, "repair_upx_elf", lambda s, d: ["removed 10 trailing bytes"])
+
+        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe")) == {}
+
+    def test_repair_raising_is_swallowed(self, tmp_path, monkeypatch) -> None:
+        def repair_boom(s, d):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(nodes, "_run_upx_unpack", lambda s, d: False)
+        monkeypatch.setattr(nodes, "repair_upx_elf", repair_boom)
+
+        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe")) == {}

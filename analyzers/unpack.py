@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import struct
 import subprocess
 import tempfile
 
 logger = logging.getLogger(__name__)
 
 UPX_TIMEOUT_SECONDS = int(os.environ.get("CROWBAR_UPX_TIMEOUT", "60"))
+UPX_REPAIR_MAX_BYTES = 64 * 1024 * 1024
 UNPACKED_SUFFIX = ".unpacked"
 CLEAN_SUFFIX = ".clean"  # de4dot output
 PYTHON_TOOL_TIMEOUT_SECONDS = 60  # pyinstxtractor, pycdc/decompyle3
@@ -185,3 +187,129 @@ def _run_upx_unpack(src: str, dst: str) -> bool:
     except OSError:
         pass
     return False
+
+
+def _elf_upx_offsets(data: bytearray) -> tuple[str, int, int] | None:
+    """Returns ``(struct endian prefix, l_info offset, p_info offset)`` for a UPX ELF; else ``None``."""
+    if len(data) < 16 or bytes(data[:4]) != b"\x7fELF":
+        return None
+
+    ei_class, ei_data = data[4], data[5]
+    if ei_data == 1:
+        endian = "<"
+    elif ei_data == 2:
+        endian = ">"
+    else:
+        return None
+
+    try:
+        if ei_class == 1:  # ELF32
+            e_phoff = struct.unpack_from(endian + "I", data, 0x1C)[0]
+            e_phentsize = struct.unpack_from(endian + "H", data, 0x2A)[0]
+            e_phnum = struct.unpack_from(endian + "H", data, 0x2C)[0]
+        elif ei_class == 2:  # ELF64
+            e_phoff = struct.unpack_from(endian + "Q", data, 0x20)[0]
+            e_phentsize = struct.unpack_from(endian + "H", data, 0x36)[0]
+            e_phnum = struct.unpack_from(endian + "H", data, 0x38)[0]
+        else:
+            return None
+    except struct.error:
+        return None
+
+    l_info_off = e_phoff + e_phnum * e_phentsize
+    # l_info (12 bytes) must be inside the file; p_info directly follows it
+    if l_info_off + 12 + 12 > len(data):
+        return None
+    return endian, l_info_off, l_info_off + 12
+
+
+def repair_upx_elf(src: str, dst: str) -> list[str]:
+    """Repairs a tampered UPX-packed ELF in a copy and writes it to ``dst``.
+
+    Handles appended data after the UPX trailer, a replaced ``UPX!`` magic and zeroed
+    ``p_filesize``/``p_blocksize`` fields. Returns a list of human-readable descriptions of
+    the applied fixes; an empty list means no repair was possible (or needed) and ``dst``
+    is not written. ``src`` is only read, never modified. Never raises.
+    """
+    try:
+        if os.path.getsize(src) > UPX_REPAIR_MAX_BYTES:
+            return []
+        with open(src, "rb") as fh:
+            raw = fh.read(UPX_REPAIR_MAX_BYTES + 1)
+        if len(raw) > UPX_REPAIR_MAX_BYTES:
+            return []
+
+        data = bytearray(raw)
+        offsets = _elf_upx_offsets(data)
+        if offsets is None:
+            return []
+        endian, l_info_off, p_info_off = offsets
+
+        fixes: list[str] = []
+
+        # (a) Magic: restore a custom, non-zero magic used instead of "UPX!" in a plausible count.
+        magic_off = l_info_off + 4
+        magic = bytes(data[magic_off:magic_off + 4])
+        if magic != b"UPX!":
+            if magic == b"\x00\x00\x00\x00":
+                return []
+            count = data.count(magic)
+            if not 2 <= count <= 8:
+                return []
+            data = data.replace(magic, b"UPX!")
+            fixes.append(f"restored UPX! magic ({count} occurrences)")
+
+        # (b) Trailing data: the last PackHeader points at p_info_off; UPX data ends 4 bytes later.
+        occurrences: list[int] = []
+        idx = data.find(b"UPX!", l_info_off + 8)
+        while idx != -1:
+            occurrences.append(idx)
+            idx = data.find(b"UPX!", idx + 1)
+
+        pack_header_off = -1
+        for magic_pos in reversed(occurrences):
+            for delta in range(0, 64, 4):
+                pos = magic_pos + delta
+                if pos + 4 > len(data):
+                    break
+                if struct.unpack_from(endian + "I", data, pos)[0] == p_info_off:
+                    pack_header_off = magic_pos
+                    data_end = pos + 4
+                    if data_end < len(data):
+                        fixes.append(f"removed {len(data) - data_end} trailing bytes")
+                        del data[data_end:]
+                    break
+            if pack_header_off != -1:
+                break
+        if pack_header_off == -1:
+            return []
+
+        # (c) Sizes: restore zeroed p_filesize / p_blocksize from the PackHeader's u_file_size.
+        if pack_header_off + 28 <= len(data):
+            u_file_size = struct.unpack_from(endian + "I", data, pack_header_off + 24)[0]
+            if u_file_size > 0:
+                restored = False
+                for field_off in (p_info_off + 4, p_info_off + 8):
+                    if struct.unpack_from(endian + "I", data, field_off)[0] == 0:
+                        struct.pack_into(endian + "I", data, field_off, u_file_size)
+                        restored = True
+                if restored:
+                    fixes.append("restored p_filesize/p_blocksize")
+
+        if not fixes:
+            return []
+
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(dst, 0o600)
+        logger.info("[unpack_native_node] repaired UPX ELF copy at %s: %s", dst, "; ".join(fixes))
+        return fixes
+    except Exception as exc:  # noqa: BLE001 - the workflow must never crash
+        logger.warning("[unpack_native_node] UPX ELF repair failed: %s: %s", type(exc).__name__, exc)
+        try:
+            if os.path.exists(dst):
+                os.remove(dst)
+        except OSError:
+            pass
+        return []
