@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import tempfile
 from typing import Any
 
 import db
@@ -129,6 +130,7 @@ from analyzers.unpack import (
     _find_main_pyc,
     _run_tool,
     _run_upx_unpack,
+    repair_upx_elf,
 )
 from ghidra_runner import run_ghidra
 from import_combos import IMPORT_COMBO_RULES
@@ -328,6 +330,8 @@ def unpack_native_node(state: AgentState) -> dict[str, Any]:
     Does nothing (``{}``) if the packer is not UPX. If unpacking fails (tool missing,
     timeout, corrupt header) it does not crash; the original file is used.
     ``sample.sha256`` keeps the identity of the original file (this node does not touch it).
+    A failed attempt is retried once on a repaired copy (appended data, altered magic,
+    zeroed sizes) in a temporary directory; the original sample is never modified.
     """
     logger.info("[unpack_native_node]")
 
@@ -338,6 +342,28 @@ def unpack_native_node(state: AgentState) -> dict[str, Any]:
     if _run_upx_unpack(state.file_path, unpacked_path):
         logger.info("[unpack_native_node] UPX unpacked: %s", unpacked_path)
         return {"file_path": unpacked_path}
+
+    # upx -d failed: the file may be tampered with. Repair a copy and retry.
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repaired_path = os.path.join(tmpdir, "repaired")
+            fixes = repair_upx_elf(state.file_path, repaired_path)
+            if fixes and _run_upx_unpack(repaired_path, unpacked_path):
+                logger.info(
+                    "[unpack_native_node] UPX unpacked after repair (%s): %s", "; ".join(fixes), unpacked_path
+                )
+                finding = Finding(
+                    source="unpack",
+                    kind="upx_tampered",
+                    value="; ".join(fixes),
+                    confidence=0.5,
+                )
+                return {
+                    "file_path": unpacked_path,
+                    "findings": merge_findings(state.findings, [finding]),
+                }
+    except Exception as exc:  # noqa: BLE001 - the workflow must never crash
+        logger.warning("[unpack_native_node] UPX repair attempt failed: %s: %s", type(exc).__name__, exc)
     return {}
 
 
