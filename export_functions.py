@@ -25,6 +25,11 @@ Logic:
      ``findings`` are searched in the program's defined strings (equal or contained in the string);
      the value is added to the ``iocs`` list of the function referencing the matching string, and
      the function gets +3 points (once per function, regardless of the IoC count).
+  6. Syscall stubs: for every small non-external function, a tiny libc-style syscall wrapper is
+     detected with ``classify_syscall_stub`` (per-ABI number register + ``syscall`` instruction).
+     ``FUN_`` names are renamed to the real syscall name (``connect``), the function is marked as a
+     library (``syscall_stub``, a soft reason) and the name is written to the record so the host can
+     run import-combo matching on static binaries. Uncertain functions are left untouched.
 
 Note: pure logic (scoring/selection) can be imported and tested without Ghidra;
 ``main()`` runs only in a Ghidra environment (when ``currentProgram`` is present).
@@ -55,6 +60,10 @@ DECOMPILE_MODE = os.environ.get("CROWBAR_DECOMPILE_MODE", "top").strip().lower()
 AUTO_ALL_CAP = int(os.environ.get("CROWBAR_AUTO_ALL_CAP", "300"))
 AUTO_TOP_N = int(os.environ.get("CROWBAR_AUTO_TOP_N", "300"))
 MAX_STUBS = 500  # upper bound on callee records without c_code
+MAX_SYSCALL_STUB_RECORDS = 500  # upper bound on extra syscall-stub records appended to the output
+MAX_STUB_INSTRUCTIONS = 32
+MAX_STUB_BYTES = 256
+MAX_STUB_CALLS = 1
 
 # Library/compiler heuristic (is_library_heuristic). Prefix matching is case-sensitive.
 LIBRARY_NAME_PREFIXES = (
@@ -64,7 +73,7 @@ MIN_FUNCTION_BYTES = 16  # smaller: padding, thunk or a do-nothing RET
 # A function considered a library only by the name/size heuristic (without a Ghidra flag);
 # if it is entry/main or carries evidence (capa / IoC) it is NOT considered a library: a user
 # C++ function starting with "_Z", or a short function referencing an IoC, must not silently drop to 0.
-SOFT_LIBRARY_REASONS = frozenset(("prefix", "size"))
+SOFT_LIBRARY_REASONS = frozenset(("prefix", "size", "syscall_stub"))
 ENTRY_NAMES = frozenset(("main", "_start", "entry", "wmain"))
 MAX_CALLEES = 50
 MAX_XREFS = 50
@@ -135,6 +144,9 @@ DANGEROUS_APIS_EXACT = frozenset((
     "mmap64",
     "seteuid",
     "setegid",
+    "socketcall",
+    "execveat",
+    "memfd_create",
 ))
 # Union kept for external imports / backwards compatibility
 DANGEROUS_APIS = tuple(DANGEROUS_APIS_SUBSTRING) + tuple(sorted(DANGEROUS_APIS_EXACT))
@@ -205,19 +217,153 @@ def _call(obj, method, default):
         return default
 
 
-def is_entry_name(name):
-    """Entry-point/main-like name (always decompiled; never considered a library)."""
-    return str(name or "").strip().lower() in ENTRY_NAMES
+SYSCALL_NUMBER_REGS = {
+    "x86-64": frozenset(("eax", "rax")),
+    "x86": frozenset(("eax", "rax")),
+    "arm": frozenset(("r7",)),
+    "arm64": frozenset(("x8", "w8")),
+    "mips": frozenset(("v0",)),
+}
 
 
-def library_reason(func, size):
+def _operand_reg(ins, index):
+    """Register name of operand ``index`` (lowercase) or None."""
+    regs = ins.get("regs")
+    if not isinstance(regs, list) or index >= len(regs):
+        return None
+    reg = regs[index]
+    return reg.lower() if isinstance(reg, str) else None
+
+
+def _operand_scalar(ins, index):
+    """Immediate integer value of operand ``index`` or None."""
+    scalars = ins.get("scalars")
+    if not isinstance(scalars, list) or index >= len(scalars):
+        return None
+    value = scalars[index]
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _is_syscall_instruction(abi, ins):
+    """True for the architecture's syscall trap instruction (fail-closed)."""
+    mnemonic = ins.get("mnemonic")
+    if not isinstance(mnemonic, str):
+        return False
+    mnemonic = mnemonic.lower()
+    if abi == "x86-64":
+        return mnemonic == "syscall"
+    if abi == "x86":
+        return mnemonic == "int" and _operand_scalar(ins, 0) == 0x80
+    if abi == "arm":
+        return mnemonic in ("swi", "svc")
+    if abi == "arm64":
+        return mnemonic == "svc"
+    if abi == "mips":
+        return mnemonic == "syscall"
+    return False
+
+
+def _immediate_load(abi, ins):
+    """Syscall number if ``ins`` loads an immediate into a register, else None."""
+    if abi in ("x86-64", "x86"):
+        mnemonic = ins.get("mnemonic")
+        if mnemonic == "mov":
+            return _operand_scalar(ins, 1)
+        if mnemonic == "xor" and _operand_reg(ins, 0) == _operand_reg(ins, 1):
+            return 0
+        return None
+    if abi == "arm":
+        if ins.get("mnemonic") in ("mov", "movs", "movw", "mov.w"):
+            return _operand_scalar(ins, 1)
+        return None
+    if abi == "arm64":
+        if ins.get("mnemonic") in ("mov", "movz"):
+            return _operand_scalar(ins, 1)
+        return None
+    if abi == "mips":
+        mnemonic = ins.get("mnemonic")
+        if mnemonic == "li":
+            return _operand_scalar(ins, 1)
+        if mnemonic in ("addiu", "ori") and _operand_reg(ins, 1) == "zero":
+            return _operand_scalar(ins, 2)
+    return None
+
+
+def _resolve_syscall_number(abi, instructions, syscall_index):
+    """Resolves the syscall number around ``syscall_index``; None when uncertain.
+
+    The scan goes backwards from the trap. A call between the number-register write and
+    the trap may clobber the register, so it aborts the scan (fail-closed).
+    """
+    if abi == "arm":
+        immediate = _operand_scalar(instructions[syscall_index], 0)
+        if immediate is not None and 0x900000 <= immediate <= 0x9FFFFF:
+            return immediate - 0x900000
+
+    number_regs = SYSCALL_NUMBER_REGS.get(abi, frozenset())
+    for index in range(syscall_index - 1, -1, -1):
+        ins = instructions[index]
+        if not isinstance(ins, dict):
+            return None
+        if ins.get("is_call"):
+            return None
+        if _operand_reg(ins, 0) in number_regs:
+            return _immediate_load(abi, ins)
+    return None
+
+
+def classify_syscall_stub(abi, instructions, size, tables):
+    """Detects a tiny syscall wrapper: ``{"syscall": name, "number": n}`` or None (fail-closed).
+
+    ``instructions`` are plain dicts in program order:
+    ``{"mnemonic": str, "regs": [str|None, ...], "scalars": [int|None, ...], "is_call": bool}``.
+    """
+    try:
+        table = tables.get(abi) if isinstance(tables, dict) else None
+        if not isinstance(table, dict) or not table:
+            return None
+        if not isinstance(instructions, list):
+            return None
+        size = int(size)
+        if not 0 < size <= MAX_STUB_BYTES:
+            return None
+        if len(instructions) > MAX_STUB_INSTRUCTIONS:
+            return None
+
+        syscall_indexes = []
+        calls = 0
+        for index, ins in enumerate(instructions):
+            if not isinstance(ins, dict):
+                return None
+            if ins.get("is_call"):
+                calls += 1
+            if _is_syscall_instruction(abi, ins):
+                syscall_indexes.append(index)
+        if len(syscall_indexes) != 1 or calls > MAX_STUB_CALLS:
+            return None
+
+        number = _resolve_syscall_number(abi, instructions, syscall_indexes[0])
+        if not isinstance(number, int) or isinstance(number, bool):
+            return None
+        name = table.get(number)
+        if not isinstance(name, str) or not name:
+            return None
+        return {"syscall": name, "number": number}
+    except Exception:
+        return None
+
+
+def library_reason(func, size, syscall=None):
     """Why the function is considered a library/stub: ``""`` (not considered) or
-    ``"thunk"`` | ``"external"`` | ``"prefix"`` | ``"size"`` (first match in that order).
+    ``"thunk"`` | ``"external"`` | ``"syscall_stub"`` | ``"prefix"`` | ``"size"``
+    (first match in that order).
     """
     if _call(func, "isThunk", False):
         return "thunk"
     if _call(func, "isExternal", False):
         return "external"
+    if syscall:
+        return "syscall_stub"
     name = str(_call(func, "getName", "") or "")
     if name.startswith(LIBRARY_NAME_PREFIXES):
         return "prefix"
@@ -227,6 +373,11 @@ def library_reason(func, size):
     except (TypeError, ValueError):
         pass
     return ""
+
+
+def is_entry_name(name):
+    """Entry-point/main-like name (always decompiled; never considered a library)."""
+    return str(name or "").strip().lower() in ENTRY_NAMES
 
 
 def is_library_heuristic(func, size):
@@ -386,12 +537,155 @@ def read_input(path):
     )
 
 
+def read_syscall_tables(path):
+    """Reads ``syscall_tables`` from the input JSON, with integer syscall numbers.
+
+    JSON object keys are strings; they are converted back to ``int``. Malformed or
+    missing data yields ``{}`` and this function never raises.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        raw = data.get("syscall_tables") if isinstance(data, dict) else None
+        if not isinstance(raw, dict):
+            return {}
+        tables = {}
+        for abi, table in raw.items():
+            if not isinstance(abi, str) or not isinstance(table, dict):
+                continue
+            converted = {}
+            for number, name in table.items():
+                try:
+                    key = int(number)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(name, str) and name:
+                    converted[key] = name
+            if converted:
+                tables[abi] = converted
+        return tables
+    except Exception:
+        return {}
+
+
 # --------------------------------------------------------------------------- #
 # Part tied to the Ghidra API
 # --------------------------------------------------------------------------- #
 def fmt_addr(addr):
     """Converts a Ghidra address to the '0x401000' form (consistent with the hint format)."""
     return "0x%x" % (int(addr.getOffset()) & 0xFFFFFFFFFFFFFFFF)
+
+
+def _register_name(register):
+    """Register name (lowercase) from a Ghidra Register-like object, or None."""
+    if register is None:
+        return None
+    try:
+        name = register.getName()
+    except Exception:
+        name = str(register)
+    return str(name).lower()
+
+
+def ghidra_abi():
+    """ABI key for ``SYSCALL_TABLES`` from the loaded ELF program, or None (never raises).
+
+    Only ELF is considered: PE/Mach-O and unknown processors (MIPS64, PowerPC, ...) return None.
+    """
+    try:
+        executable_format = str(currentProgram.getExecutableFormat() or "")  # noqa: F821
+        if "ELF" not in executable_format.upper():
+            return None
+        language = currentProgram.getLanguage()  # noqa: F821
+        processor = str(language.getProcessor().toString()).strip().lower()
+        size = int(language.getLanguageDescription().getSize())
+        if processor == "x86":
+            if size == 64:
+                return "x86-64"
+            if size == 32:
+                return "x86"
+        elif processor == "arm":
+            if size == 32:
+                return "arm"
+        elif processor == "aarch64":
+            return "arm64"
+        elif processor == "mips":
+            if size == 32:
+                return "mips"
+        return None
+    except Exception:
+        return None
+
+
+def instruction_dicts(func):
+    """Instruction dicts (program order) for ``classify_syscall_stub`` (at most MAX+1)."""
+    instructions = []
+    try:
+        listing = currentProgram.getListing()  # noqa: F821
+        for ins in listing.getInstructions(func.getBody(), True):
+            try:
+                regs = []
+                scalars = []
+                for index in range(int(ins.getNumOperands())):
+                    regs.append(_register_name(ins.getRegister(index)))
+                    scalar = ins.getScalar(index)
+                    scalars.append(scalar.getValue() if scalar is not None else None)
+                instructions.append({
+                    "mnemonic": str(ins.getMnemonicString() or "").lower(),
+                    "regs": regs,
+                    "scalars": scalars,
+                    "is_call": bool(ins.getFlowType().isCall()),
+                })
+            except Exception:
+                return instructions
+            if len(instructions) >= MAX_STUB_INSTRUCTIONS + 1:
+                break
+    except Exception:
+        return instructions
+    return instructions
+
+
+def detect_syscall_stubs(abi, tables):
+    """Renames detected syscall wrappers and returns ``{entry_offset: syscall_name}``.
+
+    Only ``FUN_`` functions are renamed (existing real names are kept but still reported).
+    Every uncertainty leaves the function exactly as it is.
+    """
+    hits = {}
+    if not abi or not isinstance(tables, dict) or not tables:
+        return hits
+    try:
+        from ghidra.program.model.symbol import SourceType
+    except Exception:
+        return hits
+    try:
+        for func in currentProgram.getFunctionManager().getFunctions(True):  # noqa: F821
+            try:
+                if func.isExternal():
+                    continue
+                size = int(func.getBody().getNumAddresses())
+                if size > MAX_STUB_BYTES:
+                    continue
+                result = classify_syscall_stub(abi, instruction_dicts(func), size, tables)
+                if not result:
+                    continue
+                name = result["syscall"]
+                entry = fmt_addr(func.getEntryPoint())
+                old_name = str(func.getName())
+                if old_name.startswith("FUN_"):
+                    try:
+                        func.setName(name, SourceType.ANALYSIS)
+                    except Exception:
+                        try:
+                            func.setName(name + "_" + entry[2:], SourceType.ANALYSIS)
+                        except Exception:
+                            pass
+                hits[entry] = name
+            except Exception as exc:
+                printerr("[export_functions] failed to detect syscall stub: " + str(exc))  # noqa: F821
+    except Exception as exc:
+        printerr("[export_functions] syscall stub detection failed: " + str(exc))  # noqa: F821
+    return hits
 
 
 def map_hints_to_functions(hints):
@@ -647,12 +941,14 @@ def decompile(decomp, func):
     return code, warnings
 
 
-def collect_records(hits, combo_apis, ioc_hits=None):
+def collect_records(hits, combo_apis, ioc_hits=None, syscall_stubs=None):
     """Produces a decompile-free record (name, address, size, callees, priority) for ALL functions.
 
     ``ioc_hits``: {entry_address: [ioc, ...]} (output of ``map_iocs_to_functions``).
+    ``syscall_stubs``: {entry_address: syscall_name} (output of ``detect_syscall_stubs``).
     """
     ioc_hits = ioc_hits or {}
+    syscall_stubs = syscall_stubs or {}
     records = []
     try:
         entry_point = currentProgram.getEntryPoint()  # noqa: F821 (Ghidra)
@@ -666,6 +962,7 @@ def collect_records(hits, combo_apis, ioc_hits=None):
             entry = fmt_addr(func.getEntryPoint())
             capa_hits = list(hits.get(entry, []))
             iocs = list(ioc_hits.get(entry, []))
+            syscall = str(syscall_stubs.get(entry, "") or "")
             size = int(func.getBody().getNumAddresses())
             callee_addrs, callee_names = get_callees(func)
             try:
@@ -673,7 +970,7 @@ def collect_records(hits, combo_apis, ioc_hits=None):
             except Exception:
                 is_entry = False
 
-            reason = library_reason(func, size)
+            reason = library_reason(func, size, syscall)
             is_library = bool(reason)
             # Evidence/entry exception: the name/size heuristic alone does not make an entry/main
             # function or one carrying evidence a library (the Ghidra thunk/external flag is still definitive).
@@ -695,6 +992,7 @@ def collect_records(hits, combo_apis, ioc_hits=None):
                 "is_entry": is_entry,
                 "c_code": "",
                 "llm_summary": "",
+                "syscall": syscall,
                 "_func": func,
             })
         except Exception as exc:
@@ -714,6 +1012,13 @@ def main():
     results = []
     try:
         hints, findings, combo_apis, decoded_hints = read_input(input_json_path)
+        syscall_tables = read_syscall_tables(input_json_path)
+        abi = ghidra_abi()
+        syscall_stubs = {}
+        if abi and syscall_tables:
+            syscall_stubs = detect_syscall_stubs(abi, syscall_tables)
+            println("[export_functions] detected %d syscall stubs (%s)" % (len(syscall_stubs), abi))  # noqa: F821
+
         hits = map_hints_to_functions(hints)
         combo_set = active_combo_apis(findings, combo_apis)
 
@@ -723,7 +1028,7 @@ def main():
             add_ioc_hits(ioc_hits, entry, values)
         println("[export_functions] %d functions reference an IoC/decoded string" % len(ioc_hits))  # noqa: F821
 
-        records = collect_records(hits, combo_set, ioc_hits)
+        records = collect_records(hits, combo_set, ioc_hits, syscall_stubs)
         propagate_priority(records)
         chosen, stubs = plan_export(records)
         println("[export_functions] scanned %d functions (%d library/stub), %d to decompile, %d stubs" % (  # noqa: F821
@@ -742,6 +1047,23 @@ def main():
             del record["_func"]
             record.pop("is_entry", None)
             results.append(record)
+
+        # All detected syscall names must reach the host (import-combo matching on static binaries),
+        # even when their wrapper was not selected for decompilation.
+        output_offsets = {record["offset"] for record in results}
+        extra = 0
+        for record in records:
+            if extra >= MAX_SYSCALL_STUB_RECORDS:
+                break
+            if not record.get("syscall") or record["offset"] in output_offsets:
+                continue
+            record["c_code"] = ""
+            record["xrefs"] = get_xrefs(record["_func"])
+            del record["_func"]
+            record.pop("is_entry", None)
+            results.append(record)
+            output_offsets.add(record["offset"])
+            extra += 1
     except Exception as exc:
         printerr("[export_functions] unexpected error: " + str(exc))  # noqa: F821
 
