@@ -11,9 +11,11 @@ from urllib.parse import urlsplit
 
 from analyzers.capa_floss import _IPV4_RE, _URL_RE
 from analyzers.lnk import (
+    DOCUMENT_ICON_REASON,
     LNK_CLSID,
     LNK_MAGIC,
     MAX_LNK_BYTES,
+    PADDED_ARGUMENTS_REASON,
     lnk_command_line,
     lnk_suspicious_reasons,
     parse_lnk,
@@ -102,6 +104,8 @@ _MIN_MULTI_LABEL_TLD_LABEL_LEN = 2
 _MIN_MULTI_LABEL_DOMAIN_LABELS = 3
 
 _URL_TRAILING_CHARS = ");,'\""
+# A pipe ends a URL in script text ("...a.ps1|iex"); a literal pipe in a URL is percent-encoded.
+_URL_TERMINATORS = ("|",)
 _IGNORED_IPS = frozenset({"0.0.0.0", "255.255.255.255"})
 
 
@@ -128,9 +132,35 @@ def _decode_script_bytes(data: bytes) -> str:
         return data.decode("utf-8", errors="replace")
 
 
+# A few scattered NULs must not push a script off the script route (S-13 evasion), but
+# random/encrypted data already has ~0.39% NULs (1/256): it is rejected by the control-char
+# ratio (~11% for random bytes, ~0 for any text encoding, legacy code pages included).
+_MAX_NUL_RATIO = 0.01
+_MAX_CONTROL_RATIO = 0.01
+_TEXT_CONTROL_CHARS = frozenset("\t\n\r\f\v\x1a\x1b")
+
+
+def _is_binary_like(text: str) -> bool:
+    """True for decoded binary data: too many NULs or non-whitespace control characters."""
+    if not text:
+        return False  # an empty file is not binary; content sniffing rejects it separately
+    if text.count("\x00") / len(text) > _MAX_NUL_RATIO:
+        return True
+    controls = sum(
+        1 for char in text
+        if char < " " and char != "\x00" and char not in _TEXT_CONTROL_CHARS
+    )
+    return controls / len(text) > _MAX_CONTROL_RATIO
+
+
+def strip_nuls(text: str) -> str:
+    """Removes scattered NULs so they cannot split keywords ("Wscr\\0ipt.Shell")."""
+    return text.replace("\x00", "")
+
+
 def _looks_like_text(text: str) -> bool:
-    """Rejects decoded binary garbage (embedded NULs or too many replacement chars)."""
-    if not text or "\x00" in text:
+    """Rejects decoded binary garbage (binary-like bytes or too many replacement chars)."""
+    if not text or _is_binary_like(text):
         return False
     return text.count("\ufffd") / len(text) <= _MAX_REPLACEMENT_RATIO
 
@@ -202,11 +232,11 @@ def detect_script_type(file_path: str, die_info: dict[str, Any] | None = None) -
         return hint
 
     # A binary blob renamed to .ps1/.bat must not skip the binary tools. The extension only
-    # needs NUL-free text (a legacy code page script may decode with replacement chars);
-    # content sniffing needs clean text.
+    # needs text-like bytes (a legacy code page script may decode with replacement chars);
+    # content sniffing needs clean text. Scattered NULs (<1%) are tolerated and stripped.
     # A .lnk file only counts as LNK when the header magic also matched above.
     text = _decode_script_bytes(head)
-    if "\x00" in text:
+    if _is_binary_like(text):
         return None
 
     extension = os.path.splitext(file_path)[1].lower()
@@ -214,7 +244,7 @@ def detect_script_type(file_path: str, die_info: dict[str, Any] | None = None) -
         return _EXTENSION_TYPES[extension]
     if not _looks_like_text(text):
         return None
-    return _sniff_script_type(text)
+    return _sniff_script_type(strip_nuls(text))
 
 
 # --------------------------------------------------------------------------- #
@@ -353,12 +383,19 @@ def _bare_domain_is_plausible(domain: str) -> bool:
     )
 
 
+def _clean_url(url: str) -> str:
+    """Cuts a URL at a script terminator and strips trailing punctuation."""
+    for terminator in _URL_TERMINATORS:
+        url = url.split(terminator, 1)[0]
+    return url.rstrip(_URL_TRAILING_CHARS)
+
+
 def extract_script_iocs(text: str) -> dict[str, list[str]]:
     """Extracts URLs, IPv4 addresses and allowlisted bare domains from script text."""
     if not isinstance(text, str) or not text:
         return {"url": [], "ip": [], "domain": []}
 
-    urls = _dedupe_capped(url.rstrip(_URL_TRAILING_CHARS) for url in _URL_RE.findall(text))
+    urls = _dedupe_capped(_clean_url(url) for url in _URL_RE.findall(text))
     ips = _dedupe_capped(ip for ip in _IPV4_RE.findall(text) if not _ip_is_ignored(ip))
 
     lowered = text.lower()
@@ -489,6 +526,10 @@ def _analyze_text(text: str, script_type: str, file_path: str) -> list[Finding]:
     return findings
 
 
+LNK_DECEPTION_KIND = "lnk_deception"
+LNK_DECEPTION_REASONS = frozenset({PADDED_ARGUMENTS_REASON, DOCUMENT_ICON_REASON})
+
+
 def _analyze_lnk_file(file_path: str) -> list[Finding]:
     """Statically parses a Shell Link file; the target is never executed or resolved."""
     try:
@@ -507,7 +548,15 @@ def _analyze_lnk_file(file_path: str) -> list[Finding]:
         findings.append(_finding("lnk_target", target, 0.5))
     if info.arguments:
         findings.append(_finding("lnk_args", info.arguments[:2048], 0.5))
-    findings.extend(_finding("lnk_suspicious", reason, 0.6) for reason in lnk_suspicious_reasons(info))
+    reasons = lnk_suspicious_reasons(info)
+    findings.extend(_finding("lnk_suspicious", reason, 0.6) for reason in reasons)
+    # Deception tricks (hidden arguments, document icon on an interpreter) are a behavior
+    # signal; a bare LOLBin target or a missing visible target stay informational.
+    findings.extend(
+        _finding(LNK_DECEPTION_KIND, reason, 0.8)
+        for reason in reasons
+        if reason in LNK_DECEPTION_REASONS
+    )
 
     text = lnk_command_line(info) + "\n" + info.working_dir + "\n" + info.icon_location + "\n" + info.name
     findings.extend(_analyze_text(text, "lnk", file_path))
@@ -519,7 +568,7 @@ def analyze_script_file(file_path: str, script_type: str) -> list[Finding]:
     try:
         if script_type == "lnk":
             return _analyze_lnk_file(file_path)
-        return _analyze_text(read_script_text(file_path), script_type, file_path)
+        return _analyze_text(strip_nuls(read_script_text(file_path)), script_type, file_path)
     except Exception as exc:  # noqa: BLE001 - standalone analysis must never crash the caller
         logger.warning("[script] analysis failed for %s: %s", file_path, exc)
         return []

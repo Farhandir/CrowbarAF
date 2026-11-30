@@ -202,3 +202,37 @@ def test_deobf_combo_plus_independent_yara_is_malicious():
     yara = Finding(source="yara", kind="rule", value="Some_Family", confidence=1.0)
     v = compute_verdict([], [DEOBF_COMBO, yara], {})
     assert v["verdict"] == "malicious"
+
+
+# --------------------------------------------------------------------------- #
+# LNK deception signal
+# --------------------------------------------------------------------------- #
+LNK_DECEPTION = Finding(
+    source="script", kind="lnk_deception", value="padded arguments", confidence=0.8
+)
+LNK_LOLBIN_ONLY = Finding(
+    source="script", kind="lnk_suspicious", value="lolbin target", confidence=0.6
+)
+
+
+def test_lnk_deception_alone_needs_review_with_script_signal():
+    v = compute_verdict([], [LNK_DECEPTION], {})
+    assert v["verdict"] == "needs_review"
+    assert v["counts"]["signals"] == ["script"]
+
+
+def test_lnk_suspicious_lolbin_alone_is_not_a_signal():
+    v = compute_verdict([], [LNK_LOLBIN_ONLY], {})
+    assert v["counts"]["signals"] == []
+    assert v["verdict"] != "malicious"
+
+
+def test_lnk_deception_plus_script_url_is_capped_at_review():
+    v = compute_verdict([], [LNK_DECEPTION, URL], {})
+    assert v["verdict"] == "needs_review"
+
+
+def test_lnk_deception_plus_independent_yara_is_malicious():
+    yara = Finding(source="yara", kind="rule", value="Some_Family", confidence=1.0)
+    v = compute_verdict([], [LNK_DECEPTION, yara], {})
+    assert v["verdict"] == "malicious"
