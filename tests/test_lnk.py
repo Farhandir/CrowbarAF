@@ -1,0 +1,628 @@
+"""Static Shell Link (.lnk) parsing: structures, hostile input and suspicion heuristics.
+
+Every buffer is synthetic and built with ``struct.pack`` inside this file; the only
+"targets" are harmless example paths (example.com, 192.0.2.x style data).
+"""
+
+from __future__ import annotations
+
+import random
+import struct
+import time
+
+import pytest
+
+from analyzers.lnk import (
+    LNK_CLSID,
+    MAX_LNK_STRING_CHARS,
+    LnkInfo,
+    lnk_command_line,
+    lnk_suspicious_reasons,
+    parse_lnk,
+)
+
+# LinkFlags (MS-SHLLINK 2.1)
+HAS_LINK_TARGET_ID_LIST = 0x00000001
+HAS_LINK_INFO = 0x00000002
+HAS_NAME = 0x00000004
+HAS_RELATIVE_PATH = 0x00000008
+HAS_WORKING_DIR = 0x00000010
+HAS_ARGUMENTS = 0x00000020
+HAS_ICON_LOCATION = 0x00000040
+IS_UNICODE = 0x00000080
+
+ENVIRONMENT_VARIABLE_DATA_BLOCK = 0xA0000001
+ICON_ENVIRONMENT_DATA_BLOCK = 0xA0000007
+
+
+# --------------------------------------------------------------------------- #
+# Synthetic LNK builders
+# --------------------------------------------------------------------------- #
+def _string_field(value: str, unicode: bool) -> bytes:
+    """Builds a StringData field (u16 char count + chars, not NUL-terminated)."""
+    if unicode:
+        return struct.pack("<H", len(value)) + value.encode("utf-16-le")
+    raw = value.encode("cp1252")
+    return struct.pack("<H", len(raw)) + raw
+
+
+def _link_info(
+    *,
+    local: str = "",
+    suffix: str = "",
+    unicode_local: str = "",
+    unicode_suffix: str = "",
+    header_size: int = 0x1C,
+) -> bytes:
+    """Builds a LinkInfo structure (ANSI 0x1C header or Unicode 0x24 header)."""
+    body = b""
+    local_offset = 0
+    suffix_offset = 0
+    unicode_local_offset = 0
+    unicode_suffix_offset = 0
+    if local:
+        local_offset = header_size + len(body)
+        body += local.encode("cp1252") + b"\x00"
+    if suffix:
+        suffix_offset = header_size + len(body)
+        body += suffix.encode("cp1252") + b"\x00"
+    if header_size >= 0x24:
+        if unicode_local:
+            unicode_local_offset = header_size + len(body)
+            body += unicode_local.encode("utf-16-le") + b"\x00\x00"
+        if unicode_suffix:
+            unicode_suffix_offset = header_size + len(body)
+            body += unicode_suffix.encode("utf-16-le") + b"\x00\x00"
+    size = header_size + len(body)
+    fields = [size, header_size, 1, 0, local_offset, 0, suffix_offset]
+    if header_size >= 0x24:
+        fields += [unicode_local_offset, unicode_suffix_offset]
+    return struct.pack(f"<{len(fields)}I", *fields) + body
+
+
+def _extra_block(signature: int, ansi: str = "", unicode_text: str = "") -> bytes:
+    """Builds a fixed-size environment data block (TargetAnsi 260 + TargetUnicode 520)."""
+    ansi_field = ansi.encode("cp1252")[:259].ljust(260, b"\x00")
+    unicode_field = unicode_text.encode("utf-16-le")[:518].ljust(520, b"\x00")
+    payload = ansi_field + unicode_field
+    return struct.pack("<II", 8 + len(payload), signature) + payload
+
+
+def _header(
+    flags: int,
+    *,
+    show_command: int = 1,
+    clsid: bytes = LNK_CLSID,
+    header_size: int = 0x4C,
+) -> bytes:
+    """Builds the fixed 0x4C-byte Shell Link header."""
+    return (
+        struct.pack("<I", header_size)
+        + clsid
+        + struct.pack("<I", flags)
+        + struct.pack("<I", 0x20)  # FileAttributes
+        + b"\x00" * 24  # creation/access/write times
+        + struct.pack("<I", 0)  # FileSize
+        + struct.pack("<i", 0)  # IconIndex
+        + struct.pack("<I", show_command)
+        + struct.pack("<H", 0)  # HotKey
+        + b"\x00" * 10  # reserved
+    )
+
+
+def build_lnk(
+    *,
+    target: str = "",
+    target_suffix: str = "",
+    args: str = "",
+    icon: str = "",
+    unicode: bool = True,
+    env_target: str | None = None,
+    idlist: bytes = b"",
+    workdir: str = "",
+    name: str = "",
+    relative_path: str = "",
+    link_info: bytes | None = None,
+    icon_block_target: str = "",
+) -> bytes:
+    """Assembles header + optional IDList + LinkInfo + StringData + ExtraData + terminal."""
+    flags = 0
+    prefix = b""
+    if idlist:
+        flags |= HAS_LINK_TARGET_ID_LIST
+        prefix += struct.pack("<H", len(idlist)) + idlist
+    if target or link_info is not None:
+        flags |= HAS_LINK_INFO
+        if link_info is not None:
+            prefix += link_info
+        elif unicode:
+            prefix += _link_info(
+                unicode_local=target,
+                unicode_suffix=target_suffix,
+                header_size=0x24,
+            )
+        else:
+            prefix += _link_info(local=target, suffix=target_suffix, header_size=0x1C)
+    if name:
+        flags |= HAS_NAME
+    if relative_path:
+        flags |= HAS_RELATIVE_PATH
+    if workdir:
+        flags |= HAS_WORKING_DIR
+    if args:
+        flags |= HAS_ARGUMENTS
+    if icon:
+        flags |= HAS_ICON_LOCATION
+    if unicode:
+        flags |= IS_UNICODE
+
+    strings = b""
+    if name:
+        strings += _string_field(name, unicode)
+    if relative_path:
+        strings += _string_field(relative_path, unicode)
+    if workdir:
+        strings += _string_field(workdir, unicode)
+    if args:
+        strings += _string_field(args, unicode)
+    if icon:
+        strings += _string_field(icon, unicode)
+
+    extra = b""
+    if env_target:
+        extra += _extra_block(
+            ENVIRONMENT_VARIABLE_DATA_BLOCK,
+            ansi=env_target,
+            unicode_text=env_target if unicode else "",
+        )
+    if icon_block_target:
+        extra += _extra_block(
+            ICON_ENVIRONMENT_DATA_BLOCK,
+            ansi=icon_block_target,
+            unicode_text=icon_block_target if unicode else "",
+        )
+
+    return _header(flags) + prefix + strings + extra + struct.pack("<I", 0)
+
+
+# --------------------------------------------------------------------------- #
+# Happy-path parsing
+# --------------------------------------------------------------------------- #
+def test_parse_unicode_fields():
+    data = build_lnk(
+        target="C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        args="-nop -w hidden",
+        icon="C:\\Windows\\System32\\shell32.dll,27",
+        workdir="C:\\Windows\\System32",
+        name="Document",
+    )
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert info.flags & IS_UNICODE
+    assert info.show_command == 1
+    assert info.target_path == "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    assert info.arguments == "-nop -w hidden"
+    assert info.working_dir == "C:\\Windows\\System32"
+    assert info.icon_location == "C:\\Windows\\System32\\shell32.dll,27"
+    assert info.name == "Document"
+    assert info.env_target == ""
+    assert info.relative_path == ""
+
+
+def test_parse_ansi_fields():
+    data = build_lnk(
+        target="C:\\Windows\\System32\\cmd.exe",
+        args="/c calc",
+        icon="C:\\Windows\\System32\\shell32.dll,1",
+        workdir="C:\\Windows",
+        name="Legacy",
+        unicode=False,
+    )
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert not info.flags & IS_UNICODE
+    assert info.target_path == "C:\\Windows\\System32\\cmd.exe"
+    assert info.arguments == "/c calc"
+    assert info.working_dir == "C:\\Windows"
+    assert info.icon_location == "C:\\Windows\\System32\\shell32.dll,1"
+    assert info.name == "Legacy"
+
+
+def test_link_info_header_0x1c_uses_ansi_fields():
+    link_info = _link_info(local="C:\\Tools\\", suffix="run.exe", header_size=0x1C)
+    info = parse_lnk(_header(HAS_LINK_INFO) + link_info + struct.pack("<I", 0))
+
+    assert info.target_path == "C:\\Tools\\run.exe"
+    assert info.notes == []
+
+
+def test_link_info_header_0x24_uses_unicode_fields():
+    link_info = _link_info(
+        local="C:\\ANSI\\cmd.exe",
+        unicode_local="C:\\Unicode\\cmd.exe",
+        header_size=0x24,
+    )
+    info = parse_lnk(_header(HAS_LINK_INFO) + link_info + struct.pack("<I", 0))
+
+    assert info.target_path == "C:\\Unicode\\cmd.exe"  # Unicode wins over ANSI
+    assert info.notes == []
+
+
+def test_link_info_unicode_common_suffix_is_appended():
+    link_info = _link_info(
+        unicode_local="C:\\Users\\Public\\",
+        unicode_suffix="stage.exe",
+        header_size=0x24,
+    )
+    info = parse_lnk(_header(HAS_LINK_INFO) + link_info + struct.pack("<I", 0))
+
+    assert info.target_path == "C:\\Users\\Public\\stage.exe"
+
+
+def test_link_info_ansi_common_suffix_is_appended():
+    data = build_lnk(target="C:\\Users\\Public\\", target_suffix="stage.exe", unicode=False)
+    info = parse_lnk(data)
+
+    assert info.target_path == "C:\\Users\\Public\\stage.exe"
+
+
+def test_idlist_is_skipped():
+    idlist = b"\x14\x00\x1f\x50" + b"\x00" * 20
+    data = build_lnk(
+        idlist=idlist,
+        target="C:\\Windows\\System32\\cmd.exe",
+        args="/c calc",
+    )
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert info.flags & HAS_LINK_TARGET_ID_LIST
+    assert info.target_path == "C:\\Windows\\System32\\cmd.exe"
+    assert info.arguments == "/c calc"
+
+
+def test_environment_variable_data_block_is_read_and_preferred():
+    data = build_lnk(env_target="%COMSPEC%", args="/c calc")
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert info.env_target == "%COMSPEC%"
+    assert info.target_path == ""
+    assert lnk_command_line(info) == "%COMSPEC% /c calc"
+
+
+def test_environment_variable_data_block_ansi_fallback():
+    data = build_lnk(env_target="%TEMP%\\stage.exe", unicode=False)
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert info.env_target == "%TEMP%\\stage.exe"
+
+
+def test_icon_environment_data_block_sets_icon_location():
+    data = build_lnk(icon_block_target="%SystemRoot%\\System32\\shell32.dll,3")
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert info.icon_location == "%SystemRoot%\\System32\\shell32.dll,3"
+
+
+def test_string_data_fields_keep_their_order():
+    data = build_lnk(
+        name="the name",
+        relative_path="..\\..\\target.exe",
+        workdir="C:\\Work",
+        args="--flag",
+        icon="C:\\Icons\\a.ico",
+        unicode=True,
+    )
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert (info.name, info.relative_path, info.working_dir, info.arguments, info.icon_location) == (
+        "the name",
+        "..\\..\\target.exe",
+        "C:\\Work",
+        "--flag",
+        "C:\\Icons\\a.ico",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# lnk_command_line
+# --------------------------------------------------------------------------- #
+def test_lnk_command_line_prefers_environment_target():
+    info = LnkInfo(
+        env_target="%COMSPEC%",
+        target_path="C:\\Windows\\System32\\cmd.exe",
+        relative_path="..\\cmd.exe",
+        arguments="/c whoami",
+    )
+    assert lnk_command_line(info) == "%COMSPEC% /c whoami"
+
+
+def test_lnk_command_line_falls_back_to_target_and_relative_path():
+    assert lnk_command_line(LnkInfo(target_path="C:\\a\\b.exe", arguments="-x")) == "C:\\a\\b.exe -x"
+    assert lnk_command_line(LnkInfo(relative_path="..\\cmd.exe")) == "..\\cmd.exe"
+    assert lnk_command_line(LnkInfo()) == ""
+
+
+# --------------------------------------------------------------------------- #
+# Hostile / malformed input
+# --------------------------------------------------------------------------- #
+def test_parse_truncated_header_never_raises():
+    for data in (b"", b"\x4c\x00\x00\x00", _header(0)[:-1], b"\x00" * 10):
+        info = parse_lnk(data)
+        assert isinstance(info, LnkInfo)
+        assert info.notes
+
+
+def test_parse_wrong_clsid_never_raises():
+    data = _header(HAS_LINK_INFO, clsid=b"\x00" * 16) + b"\x00" * 16
+
+    info = parse_lnk(data)
+
+    assert info.notes
+    assert info.flags == 0
+    assert info.target_path == ""
+
+
+def test_parse_truncated_after_header_notes_each_cut():
+    data = _header(HAS_LINK_INFO | HAS_NAME | HAS_ARGUMENTS)
+
+    info = parse_lnk(data)
+
+    assert info.notes
+    assert info.target_path == ""
+    assert info.name == ""
+    assert info.arguments == ""
+
+
+def test_count_characters_larger_than_buffer_is_truncated():
+    data = _header(HAS_ARGUMENTS) + struct.pack("<H", 1000) + b"/c calc"
+
+    info = parse_lnk(data)
+
+    assert info.arguments == "/c calc"
+    assert any("Arguments" in note for note in info.notes)
+
+
+def test_unicode_count_larger_than_buffer_is_truncated():
+    data = _header(HAS_ARGUMENTS | IS_UNICODE) + struct.pack("<H", 1000) + "ab".encode("utf-16-le") + b"\x00"
+
+    info = parse_lnk(data)
+
+    assert info.arguments == "ab"
+    assert any("Arguments" in note for note in info.notes)
+
+
+def test_link_info_size_past_the_end_is_noted():
+    link_info = bytearray(_link_info(local="C:\\x\\cmd.exe", header_size=0x1C))
+    struct.pack_into("<I", link_info, 0, len(link_info) + 4096)
+    data = _header(HAS_LINK_INFO) + bytes(link_info)
+
+    info = parse_lnk(data)
+
+    assert any("past the end" in note for note in info.notes)
+    assert info.target_path == "C:\\x\\cmd.exe"  # recoverable part is still parsed
+
+
+def test_link_info_offset_past_the_end_is_noted():
+    link_info = bytearray(_link_info(local="C:\\x\\cmd.exe", header_size=0x1C))
+    struct.pack_into("<I", link_info, 0x10, 0xFFFF)  # LocalBasePathOffset
+    data = _header(HAS_LINK_INFO) + bytes(link_info) + struct.pack("<I", 0)
+
+    info = parse_lnk(data)
+
+    assert info.target_path == ""
+    assert any("past the end" in note for note in info.notes)
+
+
+def test_invalid_link_info_header_size_still_parses_string_data():
+    link_info = bytearray(_link_info(local="C:\\x\\cmd.exe", header_size=0x1C))
+    struct.pack_into("<I", link_info, 4, 0x10)  # LinkInfoHeaderSize below 0x1C
+    data = (
+        _header(HAS_LINK_INFO | HAS_ARGUMENTS)
+        + bytes(link_info)
+        + _string_field("/c calc", unicode=False)
+    )
+
+    info = parse_lnk(data)
+
+    assert any("LinkInfoHeaderSize" in note for note in info.notes)
+    assert info.arguments == "/c calc"
+
+
+def test_random_bytes_after_valid_header_never_raise():
+    data = _header(HAS_LINK_INFO | HAS_NAME | HAS_ARGUMENTS) + b"\xff" * 64
+
+    info = parse_lnk(data)
+
+    assert isinstance(info, LnkInfo)
+    assert info.notes
+
+
+def test_random_buffer_never_raises():
+    data = random.Random(1234).randbytes(2048)
+
+    info = parse_lnk(data)
+
+    assert isinstance(info, LnkInfo)
+    assert info.notes
+
+
+def test_non_bytes_input_never_raises():
+    info = parse_lnk(None)  # type: ignore[arg-type]
+
+    assert isinstance(info, LnkInfo)
+    assert info.notes
+
+
+def test_extra_data_blocks_are_capped():
+    block = struct.pack("<II", 8, 0x12345678)  # unknown block, valid size
+    data = _header(0) + block * 70
+
+    info = parse_lnk(data)
+
+    assert any("block limit" in note for note in info.notes)
+
+
+def test_huge_argument_count_is_capped_and_fast():
+    payload = b"A" * (4 * 1024 * 1024)  # 4 MB of argument data
+    data = _header(HAS_ARGUMENTS) + struct.pack("<H", 0xFFFF) + payload
+
+    started = time.perf_counter()
+    info = parse_lnk(data)
+    elapsed = time.perf_counter() - started
+
+    assert len(info.arguments) == MAX_LNK_STRING_CHARS
+    assert info.arguments == "A" * MAX_LNK_STRING_CHARS
+    assert any("Arguments" in note for note in info.notes)
+    assert elapsed < 2.0
+
+
+# --------------------------------------------------------------------------- #
+# Suspicion heuristics
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("name", [
+    "cmd.exe",
+    "PowerShell.exe",
+    "pwsh.exe",
+    "mshta.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "msiexec.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "forfiles.exe",
+    "conhost.exe",
+    "curl.exe",
+    "schtasks.exe",
+    "wmic.exe",
+    "hh.exe",
+])
+def test_each_lolbin_target_is_flagged(name):
+    assert lnk_suspicious_reasons(LnkInfo(target_path=f"C:\\Windows\\System32\\{name}")) == [
+        "lolbin target"
+    ]
+
+
+@pytest.mark.parametrize("target", [
+    "C:\\Windows\\notepad.exe",
+    "C:\\Windows\\explorer.exe",
+    "C:\\Python312\\python.exe",
+    "C:\\Program Files\\App\\app.exe",
+])
+def test_benign_targets_are_not_flagged(target):
+    assert lnk_suspicious_reasons(LnkInfo(target_path=target)) == []
+
+
+def test_lolbin_detection_ignores_case_and_path_separator():
+    assert lnk_suspicious_reasons(LnkInfo(target_path="C:/Windows/System32/CMD.EXE")) == [
+        "lolbin target"
+    ]
+    assert lnk_suspicious_reasons(LnkInfo(target_path='"C:\\Windows\\System32\\cmd.exe"')) == [
+        "lolbin target"
+    ]
+
+
+def test_lolbin_detection_uses_relative_path_and_env_target():
+    assert lnk_suspicious_reasons(LnkInfo(relative_path="..\\..\\wscript.exe")) == ["lolbin target"]
+    assert lnk_suspicious_reasons(LnkInfo(env_target="C:\\Windows\\System32\\mshta.exe")) == [
+        "lolbin target"
+    ]
+
+
+def test_padded_arguments_leading_whitespace_is_flagged():
+    args = " " * 100 + "/c calc"
+    assert lnk_suspicious_reasons(LnkInfo(target_path="C:\\Windows\\notepad.exe", arguments=args)) == [
+        "padded arguments"
+    ]
+
+
+def test_padded_arguments_counts_leading_newlines_and_cr():
+    args = "\r\n" * 32 + "/c calc"  # 64 leading whitespace characters
+    assert lnk_suspicious_reasons(LnkInfo(arguments=args, target_path="C:\\x\\a.exe")) == [
+        "padded arguments"
+    ]
+
+
+@pytest.mark.parametrize(("length", "expected"), [(1024, []), (1025, ["padded arguments"])])
+def test_padded_arguments_length_threshold(length, expected):
+    info = LnkInfo(target_path="C:\\x\\a.exe", arguments="a" * length)
+    assert lnk_suspicious_reasons(info) == expected
+
+
+def test_short_normal_arguments_are_not_flagged():
+    info = LnkInfo(target_path="C:\\x\\a.exe", arguments="--help -v")
+    assert lnk_suspicious_reasons(info) == []
+
+
+@pytest.mark.parametrize("extension", [
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".txt", ".jpg", ".png", ".rtf",
+])
+def test_document_icon_on_lolbin_target_is_flagged(extension):
+    info = LnkInfo(
+        target_path="C:\\Windows\\System32\\cmd.exe",
+        icon_location=f"C:\\Users\\Public\\invoice{extension},0",
+    )
+    assert lnk_suspicious_reasons(info) == [
+        "lolbin target",
+        "document icon on executable target",
+    ]
+
+
+def test_document_icon_without_index_is_flagged():
+    info = LnkInfo(target_path="C:\\Windows\\System32\\cmd.exe", icon_location="invoice.PDF")
+    assert lnk_suspicious_reasons(info) == [
+        "lolbin target",
+        "document icon on executable target",
+    ]
+
+
+def test_document_icon_on_benign_target_is_not_flagged():
+    info = LnkInfo(
+        target_path="C:\\Windows\\notepad.exe",
+        icon_location="C:\\Users\\Public\\invoice.pdf,0",
+    )
+    assert lnk_suspicious_reasons(info) == []
+
+
+def test_non_document_icon_on_lolbin_target_adds_no_document_reason():
+    info = LnkInfo(target_path="C:\\Windows\\System32\\cmd.exe", icon_location="C:\\Icons\\a.ico,2")
+    assert lnk_suspicious_reasons(info) == ["lolbin target"]
+
+
+def test_no_visible_target_requires_arguments():
+    assert lnk_suspicious_reasons(LnkInfo(arguments="/c calc")) == ["no visible target"]
+    assert lnk_suspicious_reasons(LnkInfo()) == []
+    assert lnk_suspicious_reasons(LnkInfo(target_path="C:\\x\\a.exe", arguments="/c calc")) == []
+    assert lnk_suspicious_reasons(LnkInfo(env_target="%COMSPEC%", arguments="/c calc")) == []
+
+
+def test_reasons_are_ordered_and_deduplicated():
+    info = LnkInfo(
+        target_path="C:\\Windows\\System32\\cmd.exe",
+        arguments=" " * 100 + "/c calc",
+        icon_location="C:\\Users\\Public\\invoice.pdf,0",
+    )
+
+    reasons = lnk_suspicious_reasons(info)
+
+    assert reasons == [
+        "lolbin target",
+        "padded arguments",
+        "document icon on executable target",
+    ]
+    assert len(reasons) == len(set(reasons))
