@@ -259,3 +259,55 @@ class TestUnpackNativeNode:
 
         monkeypatch.setattr(nodes.subprocess, "run", boom)
         assert nodes.unpack_native_node(self._state(tmp_path / "a.exe", "UPX")) == {}
+
+
+class TestHeaderArch:
+    @staticmethod
+    def _pe(machine: int) -> bytes:
+        head = bytearray(b"MZ" + b"\x00" * 0x7E)
+        head[0x3C:0x40] = (0x80).to_bytes(4, "little")
+        return bytes(head) + b"PE\x00\x00" + machine.to_bytes(2, "little") + b"\x00" * 64
+
+    @staticmethod
+    def _elf(machine: int, big_endian: bool = False) -> bytes:
+        head = bytearray(b"\x7fELF" + b"\x00" * 60)
+        head[4] = 1
+        head[5] = 2 if big_endian else 1
+        head[0x12:0x14] = machine.to_bytes(2, "big" if big_endian else "little")
+        return bytes(head)
+
+    @pytest.mark.parametrize(("machine", "expected"), [
+        (0x014C, "x86"), (0x8664, "x86-64"), (0xAA64, "arm64"), (0x01C4, "arm"),
+    ])
+    def test_pe_machine(self, tmp_path, machine, expected) -> None:
+        path = tmp_path / "a.exe"
+        path.write_bytes(self._pe(machine))
+        assert nodes.header_arch(str(path)) == expected
+
+    @pytest.mark.parametrize(("machine", "big", "expected"), [
+        (62, False, "x86-64"), (3, False, "x86"), (40, False, "arm"), (183, False, "arm64"),
+        (8, True, "mips"), (8, False, "mips"),
+    ])
+    def test_elf_machine_both_endians(self, tmp_path, machine, big, expected) -> None:
+        path = tmp_path / "a.elf"
+        path.write_bytes(self._elf(machine, big))
+        assert nodes.header_arch(str(path)) == expected
+
+    @pytest.mark.parametrize("data", [
+        b"", b"MZ", b"MZ" + b"\xff" * 0x40, b"\x7fELF", b"plain text\n", b"MZ" + b"\x00" * 0x3A + b"\x00\x01\x00\x00",
+    ])
+    def test_malformed_or_unknown_returns_none(self, tmp_path, data) -> None:
+        path = tmp_path / "x"
+        path.write_bytes(data)
+        assert nodes.header_arch(str(path)) is None
+
+    def test_missing_file_returns_none(self, tmp_path) -> None:
+        assert nodes.header_arch(str(tmp_path / "missing")) is None
+
+    def test_entry_node_prefers_header_over_missing_die_arch(self, tmp_path, monkeypatch) -> None:
+        path = tmp_path / "a.elf"
+        path.write_bytes(self._elf(8, big_endian=True))
+        monkeypatch.setattr(nodes, "run_die", lambda _p: {"file_type": "ELF", "packer": "none"})
+        monkeypatch.setattr(nodes, "run_yara", lambda _p: [])
+        out = entry_node(AgentState(file_path=str(path), sample=SampleInfo()))
+        assert out["sample"].arch == "mips"

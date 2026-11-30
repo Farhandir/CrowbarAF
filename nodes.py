@@ -112,6 +112,7 @@ from analyzers.triage import (
     _normalize_file_type,
     _parse_die_report,
     compute_sha256,
+    header_arch,
     run_die,
     run_yara,
 )
@@ -224,7 +225,8 @@ def entry_node(state: AgentState) -> dict[str, Any]:
         update={
             "sha256": sha256 or state.sample.sha256,
             "file_type": file_type,
-            "arch": die_info.get("arch", state.sample.arch),
+            # The PE/ELF header is authoritative; DIE often reports no architecture.
+            "arch": header_arch(state.file_path) or die_info.get("arch", state.sample.arch),
             "packer": die_info.get("packer", state.sample.packer),
             "route": route,
         }
