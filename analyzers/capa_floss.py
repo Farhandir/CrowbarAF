@@ -125,10 +125,57 @@ def _filter_hints_by_iocs(hints: list[dict[str, Any]], iocs: list[str]) -> list[
     return [h for h in hints if h.get("value") in allowed]
 
 
+# Built-in static strings fallback (FLOSS rejects ELF and files > 16 MB): printable ASCII
+# and UTF-16LE runs, read in overlapping chunks so memory stays bounded on large binaries.
+STATIC_STRINGS_MIN_LEN = 6
+STATIC_STRINGS_MAX_BYTES = 256 * 1024 * 1024
+_STATIC_STRINGS_CHUNK = 8 * 1024 * 1024
+_STATIC_STRINGS_OVERLAP = 64 * 1024
+_ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{%d,}" % STATIC_STRINGS_MIN_LEN)
+_UTF16_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){%d,}" % STATIC_STRINGS_MIN_LEN)
+
+
+def extract_static_strings(file_path: str, max_bytes: int = STATIC_STRINGS_MAX_BYTES) -> list[str]:
+    """Extracts printable ASCII/UTF-16LE strings (like ``strings``); never raises.
+
+    Only the first ``max_bytes`` are read. A run crossing a chunk border is seen whole in the
+    overlap; duplicates from the overlap are removed by ``filter_iocs``.
+    """
+    out: list[str] = []
+    try:
+        with open(file_path, "rb") as fh:
+            offset = 0
+            tail = b""
+            while offset < max_bytes:
+                chunk = fh.read(min(_STATIC_STRINGS_CHUNK, max_bytes - offset))
+                if not chunk:
+                    break
+                offset += len(chunk)
+                window = tail + chunk
+                out.extend(m.decode("ascii") for m in _ASCII_RUN_RE.findall(window))
+                out.extend(m.decode("utf-16-le") for m in _UTF16_RUN_RE.findall(window))
+                tail = window[-_STATIC_STRINGS_OVERLAP:]
+    except OSError as exc:
+        logger.warning("[static_feature_node] static strings fallback could not read the file: %s", exc)
+    return out
+
+
+def _static_strings_fallback(file_path: str, reason: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """FLOSS failed: IoC-filtered static strings without function hints."""
+    iocs = filter_iocs(extract_static_strings(file_path))
+    logger.warning(
+        "[static_feature_node] %s; using built-in static strings fallback (%d IoC strings)",
+        reason,
+        len(iocs),
+    )
+    return iocs, []
+
+
 def run_floss_with_hints(file_path: str) -> tuple[list[str], list[dict[str, Any]]]:
     """Runs ``floss -j``; returns (filtered IoCs, decoded-string hints).
 
-    Returns ``([], [])`` on error; the flow does not crash.
+    If FLOSS fails (unsupported format such as ELF, size limit, timeout, missing tool), the
+    built-in static strings fallback supplies the IoCs (no hints); the flow does not crash.
     """
     try:
         proc = subprocess.run(
@@ -161,7 +208,7 @@ def run_floss_with_hints(file_path: str) -> tuple[list[str], list[dict[str, Any]
         msg = f"unexpected error while running floss: {type(exc).__name__}: {exc}"
 
     logger.error("[static_feature_node] %s", msg)
-    return [], []
+    return _static_strings_fallback(file_path, "floss failed")
 
 
 def run_floss(file_path: str) -> list[str]:

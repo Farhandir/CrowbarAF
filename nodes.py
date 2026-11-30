@@ -112,6 +112,7 @@ from analyzers.triage import (
     _normalize_file_type,
     _parse_die_report,
     compute_sha256,
+    header_arch,
     run_die,
     run_yara,
 )
@@ -224,7 +225,8 @@ def entry_node(state: AgentState) -> dict[str, Any]:
         update={
             "sha256": sha256 or state.sample.sha256,
             "file_type": file_type,
-            "arch": die_info.get("arch", state.sample.arch),
+            # The PE/ELF header is authoritative; DIE often reports no architecture.
+            "arch": header_arch(state.file_path) or die_info.get("arch", state.sample.arch),
             "packer": die_info.get("packer", state.sample.packer),
             "route": route,
         }
@@ -406,6 +408,21 @@ def static_feature_node(state: AgentState) -> dict[str, Any]:
     }
 
 
+def _syscall_findings(result):
+    """Findings derived from detected syscall stubs (empty when there are none)."""
+    names = sorted({f.syscall for f in result if f.syscall})
+    if not names:
+        return []
+    findings = [
+        Finding(source="import_combo", kind="behavior", value=rule)
+        for rule in match_import_combos(names)
+    ]
+    findings.append(Finding(
+        source="syscall_stub", kind="syscalls", value=", ".join(names), confidence=0.5,
+    ))
+    return findings
+
+
 def deep_inspection_node(state: AgentState) -> dict[str, Any]:
     """Deep inspection: per-method .NET source or Ghidra (headless) decompilation.
 
@@ -444,7 +461,11 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
         logger.warning("[deep_inspection_node] .NET source unavailable; native Ghidra fallback")
         result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
                             decoded_hints=list(getattr(state, "floss_hints", []) or []))
-        return {"source_code": result, "route_flag": "native"}
+        out: dict[str, Any] = {"source_code": result, "route_flag": "native"}
+        new_findings = _syscall_findings(result)
+        if new_findings:
+            out["findings"] = merge_findings(state.findings, new_findings)
+        return out
 
     if state.source_code or state.route_flag != "native":
         logger.info(
@@ -456,6 +477,9 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
 
     result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
                         decoded_hints=list(getattr(state, "floss_hints", []) or []))
+    new_findings = _syscall_findings(result)
+    if new_findings:
+        return {"source_code": result, "findings": merge_findings(state.findings, new_findings)}
     return {"source_code": result}
 
 

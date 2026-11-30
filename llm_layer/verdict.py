@@ -67,8 +67,9 @@ MEDIUM_AUTHORITY = {"capa", "import_combo", "ioc", "script"}
 C2_SOURCES = ("floss", "ioc", "script")
 # Static script analysis: only a dangerous API chain is a behavior signal of its own;
 # script url/ip findings feed the C2 check, so one string never counts twice.
-# A dangerous chain found after static deobfuscation and an embedded PE are behavior signals too.
-SCRIPT_SIGNAL_KINDS = {"combo", "deobf_combo", "embedded_pe"}
+# A dangerous chain found after static deobfuscation and an embedded PE are behavior signals too,
+# as is an LNK deception trick (padded hidden arguments, document icon on an interpreter).
+SCRIPT_SIGNAL_KINDS = {"combo", "deobf_combo", "embedded_pe", "lnk_deception"}
 # Encrypted blob the script carries: explains an "unknown", never counts as evidence.
 ENCRYPTED_PAYLOAD_KIND = "encrypted_payload"
 # Script samples have no decompiled functions; an "unknown" means the static script findings

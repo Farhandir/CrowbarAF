@@ -75,6 +75,47 @@ def _normalize_arch(raw: str) -> str | None:
     return _ARCH_NORMALIZE.get(key, key)
 
 
+# Header machine fields (PE IMAGE_FILE_HEADER.Machine, ELF e_machine) -> normalized arch.
+# Read statically from the file header; used when DIE reports no architecture.
+_PE_MACHINES = {
+    0x014C: "x86",
+    0x8664: "x86-64",
+    0x01C0: "arm",
+    0x01C4: "arm",
+    0xAA64: "arm64",
+    0x0200: "ia64",
+}
+_ELF_MACHINES = {
+    3: "x86",
+    8: "mips",
+    20: "ppc",
+    21: "ppc64",
+    40: "arm",
+    62: "x86-64",
+    183: "arm64",
+    243: "riscv",
+}
+_HEADER_READ_BYTES = 4096
+
+
+def header_arch(file_path: str) -> str | None:
+    """Returns the architecture from a PE/ELF header, or ``None`` (never raises)."""
+    try:
+        with open(file_path, "rb") as fh:
+            head = fh.read(_HEADER_READ_BYTES)
+    except OSError:
+        return None
+    if head[:4] == b"\x7fELF" and len(head) >= 0x14:
+        byteorder = "big" if head[5] == 2 else "little"
+        return _ELF_MACHINES.get(int.from_bytes(head[0x12:0x14], byteorder))
+    if head[:2] == b"MZ" and len(head) >= 0x40:
+        pe_offset = int.from_bytes(head[0x3C:0x40], "little")
+        if pe_offset + 6 > len(head) or head[pe_offset:pe_offset + 4] != b"PE\x00\x00":
+            return None
+        return _PE_MACHINES.get(int.from_bytes(head[pe_offset + 4:pe_offset + 6], "little"))
+    return None
+
+
 def _parse_die_report(report: dict[str, Any]) -> dict[str, Any]:
     """Extracts sample/route information from raw ``diec --json`` output (pure logic).
 

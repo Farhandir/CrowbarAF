@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 
 from import_combos import combo_api_map
 from state import DecompiledFunction
+from syscall_tables import SYSCALL_TABLES
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ def run_ghidra(
             "decoded_hints": decoded_hints or [],
             # import_combo finding -> API names (so the script does not have to know the rules)
             "combo_apis": combo_api_map(),
+            # per-ABI syscall number tables (int keys become strings in JSON; expected)
+            "syscall_tables": SYSCALL_TABLES,
         }
         with open(input_json_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=True)

@@ -60,6 +60,10 @@ class DecompiledFunction(BaseModel):
         default="",
         description="Analysis summary produced by the Reverser Agent for this function.",
     )
+    syscall: str = Field(
+        default="",
+        description="Linux syscall name when the function is a detected syscall stub (Ghidra).",
+    )
 
 
 class SampleInfo(BaseModel):
