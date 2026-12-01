@@ -166,7 +166,7 @@ class TestReadInput:
 class TestRunGhidra:
     def _patch(self, monkeypatch, fake_run):
         monkeypatch.setattr(ghidra_runner, "_find_analyze_headless", lambda: "analyzeHeadless")
-        monkeypatch.setattr(ghidra_runner.subprocess, "run", fake_run)
+        monkeypatch.setattr(ghidra_runner, "_run_process_group", fake_run)
 
     def test_writes_combined_input_and_parses_output(self, monkeypatch) -> None:
         seen = {}
@@ -246,7 +246,7 @@ class TestDeepInspectionNode:
     def test_passes_hints_and_findings(self, monkeypatch) -> None:
         captured = {}
 
-        def fake_run_ghidra(path, hints, findings=None, decoded_hints=None):
+        def fake_run_ghidra(path, hints, findings=None, decoded_hints=None, errors=None):
             captured.update(path=path, hints=hints, findings=findings,
                             decoded_hints=decoded_hints)
             return [DecompiledFunction(offset="0x1", c_code="x")]
@@ -604,7 +604,7 @@ class TestIocsContract:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         monkeypatch.setattr(ghidra_runner, "_find_analyze_headless", lambda: "analyzeHeadless")
-        monkeypatch.setattr(ghidra_runner.subprocess, "run", fake_run)
+        monkeypatch.setattr(ghidra_runner, "_run_process_group", fake_run)
         findings = [Finding(source="floss", kind="ip", value="10.0.0.1")]
 
         decoded = [{"value": "10.0.0.1", "function": 0x401000}]

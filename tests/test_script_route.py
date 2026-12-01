@@ -38,7 +38,7 @@ def _write(tmp_path, name: str, data: str | bytes) -> str:
 def _patch_scan(monkeypatch, die_info: dict | None = None) -> None:
     monkeypatch.setattr(nodes, "compute_sha256", lambda p: "f" * 64)
     monkeypatch.setattr(nodes, "run_die", lambda p: die_info or {})
-    monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="": [])
+    monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="", errors=None: [])
 
 
 # --------------------------------------------------------------------------- #

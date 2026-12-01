@@ -95,8 +95,14 @@ MAX_VERIFY_VALUES = 500  # upper bound on unique values (each is searched in the
 
 
 def compute_finding_id(f: Finding) -> str:
-    """Deterministic finding ID: ``md5(source_kind_value_address)[:8]``."""
+    """Deterministic finding ID: ``md5(source_kind_value_address)[:8]``.
+
+    Container member findings add ``_member`` so the same rule/string in two members stays two
+    findings; findings of the sample itself (empty member) keep their historical IDs.
+    """
     raw = f"{f.source}_{f.kind}_{f.value}_{f.address}"
+    if f.member:
+        raw += f"_{f.member}"
     return hashlib.md5(raw.encode("utf-8", "replace")).hexdigest()[:8]  # noqa: S324 - identity, not security
 
 
@@ -173,11 +179,11 @@ def finalize_findings(
 
 
 def merge_findings(existing: list[Finding], new: list[Finding]) -> list[Finding]:
-    """Adds new findings to existing ones; deduplicates by (source, kind, value, address)."""
-    seen: set[tuple[str, str, str, str]] = set()
+    """Adds new findings to existing ones; deduplicates by (source, kind, value, address, member)."""
+    seen: set[tuple[str, str, str, str, str]] = set()
     merged: list[Finding] = []
     for f in [*existing, *new]:
-        key = (f.source, f.kind, f.value, f.address)
+        key = (f.source, f.kind, f.value, f.address, f.member)
         if key not in seen:
             seen.add(key)
             merged.append(f)

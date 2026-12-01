@@ -97,8 +97,14 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
     all_functions = _to_function_infos(state, include_empty=True)
     functions = [f for f in all_functions if (f.c_code or "").strip()]
     findings = _to_findings(state)
+    tool_failures = list(getattr(state, "tool_errors", None) or [])
+    # Older states (before tool_errors existed) only carry the capa error in capabilities.
+    capabilities = getattr(state, "capabilities", None)
+    if (isinstance(capabilities, dict) and capabilities.get("error")
+            and not any(str(f).startswith("capa:") for f in tool_failures)):
+        tool_failures.append(f"capa: {capabilities['error']}")
     if not functions:
-        verdict = compute_verdict(all_functions, findings, {})
+        verdict = compute_verdict(all_functions, findings, {}, tool_failures=tool_failures)
         route = (getattr(getattr(state, "sample", None), "route", "") or "").lower()
         if route == "script":
             # Scripts are never decompiled: the Ghidra hint does not apply.
@@ -175,6 +181,7 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
         not in ("0", "false", "no", "off")
     verdict = compute_verdict(all_functions, findings, result.summaries,
                               packed=packed, analysis_failures=result.failures,
+                              tool_failures=tool_failures,
                               require_two_signals=two_signal)
     # Advisory only: the labels are reported, never fed back into the verdict.
     verdict["c2_review"] = _c2_review(findings, all_functions, client)

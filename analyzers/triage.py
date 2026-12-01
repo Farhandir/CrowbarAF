@@ -204,21 +204,39 @@ def run_die(file_path: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # YARA
 # --------------------------------------------------------------------------- #
-def run_yara(file_path: str, rules_dir: str = "") -> list[dict[str, Any]]:
+def run_yara(
+    file_path: str,
+    rules_dir: str = "",
+    errors: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Applies YARA rules to the file; returns ``[{"rule", "tags", "meta"}]``.
 
     Returns ``[]`` if ``yara-python`` is not installed or the rule directory is not
     given/found (stub behavior). If ``rules_dir`` is empty, the ``CROWBAR_YARA_RULES``
-    environment variable is used.
+    environment variable is used. When ``errors`` is a list, a ``"yara: ..."`` message
+    is appended on every failure that makes the scan evidence unavailable (missing
+    directory, no rule files, missing library, compile/match error). Not configuring
+    YARA at all is not an error.
     """
     rules_dir = rules_dir or os.environ.get(YARA_RULES_ENV, "")
     if not rules_dir:
+        return []
+
+    if not os.path.isdir(rules_dir):
+        msg = f"rules directory not found: {rules_dir}"
+        logger.error("[entry_node] %s", msg)
+        if errors is not None:
+            errors.append(f"yara: {msg}")
         return []
 
     try:
         import yara  # type: ignore[import-not-found]
     except ImportError:
         logger.warning("[entry_node] yara-python is not installed; YARA scan skipped")
+        if errors is not None:
+            errors.append(
+                f"yara: yara-python is not installed (rules configured in {rules_dir})"
+            )
         return []
 
     try:
@@ -228,6 +246,10 @@ def run_yara(file_path: str, rules_dir: str = "") -> list[dict[str, Any]]:
             if name.lower().endswith((".yar", ".yara"))
         }
         if not sources:
+            msg = f"no .yar/.yara rule files in {rules_dir}"
+            logger.error("[entry_node] %s", msg)
+            if errors is not None:
+                errors.append(f"yara: {msg}")
             return []
         rules = yara.compile(filepaths=sources)
         return [
@@ -236,4 +258,6 @@ def run_yara(file_path: str, rules_dir: str = "") -> list[dict[str, Any]]:
         ]
     except Exception as exc:  # noqa: BLE001 - the workflow must never crash
         logger.error("[entry_node] YARA error: %s: %s", type(exc).__name__, exc)
+        if errors is not None:
+            errors.append(f"yara: {type(exc).__name__}: {exc}")
         return []

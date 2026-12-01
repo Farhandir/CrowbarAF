@@ -605,7 +605,7 @@ class TestGhidraRunnerPayload:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="x")
 
         monkeypatch.setattr(ghidra_runner, "_find_analyze_headless", lambda: "analyzeHeadless")
-        monkeypatch.setattr(ghidra_runner.subprocess, "run", fake_run)
+        monkeypatch.setattr(ghidra_runner, "_run_process_group", fake_run)
 
         assert ghidra_runner.run_ghidra("sample", []) == []
         tables = seen["input"]["syscall_tables"]

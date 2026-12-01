@@ -122,7 +122,20 @@ def _as_int(value) -> int:
         return 0
 
 
-def _analyst_summary(v4: dict, state_v: str | None, c2_review: dict) -> dict:
+def _as_float(value) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _analyst_summary(
+    v4: dict,
+    state_v: str | None,
+    c2_review: dict,
+    findings: list[dict] | None = None,
+    container: dict | None = None,
+) -> dict:
     """Deterministic "why this verdict / what to check first" block for the analyst."""
     counts = v4.get("counts") or {}
     cov = v4.get("coverage") or {}
@@ -133,6 +146,10 @@ def _analyst_summary(v4: dict, state_v: str | None, c2_review: dict) -> dict:
            (v4.get("reasons") or v4.get("unknown_reasons") or [])]
 
     review_first: list[str] = []
+    for failure in v4.get("tool_failures") or []:
+        review_first.append(
+            f"Tool failure: {defang_text(str(failure))[:200]} - evidence from this tool is "
+            "missing; re-run it before trusting the verdict.")
     if v4:
         if counts.get("url_dependent"):
             review_first.append(
@@ -167,32 +184,57 @@ def _analyst_summary(v4: dict, state_v: str | None, c2_review: dict) -> dict:
                                 f"{_as_int(not_analyzed)} function(s) not analyzed.")
         review_first += [defang_text(str(x)) for x in (v4.get("next_actions") or [])]
 
+    blobs = [f for f in (findings or [])
+             if str(f.get("source") or "").lower() == "container"
+             and str(f.get("kind") or "").lower() == "encrypted_payload"]
+    if blobs:
+        example = blobs[0].get("member") or str(blobs[0].get("value") or "").split(" (")[0]
+        review_first.append(
+            f"{len(blobs)} encrypted/compressed payload blob(s) inside the container could not be "
+            f"analyzed statically (e.g. {defang_text(str(example))}); recover the payload or analyze "
+            "dynamically in a sandbox.")
+    skipped = [m for m in ((container or {}).get("members") or [])
+               if isinstance(m, dict) and m.get("kind") in ("pe", "elf")
+               and not m.get("analyzed")]
+    if skipped:
+        review_first.append(f"{len(skipped)} executable member(s) not analyzed "
+                            "(cap CROWBAR_CONTAINER_MAX_ANALYZED).")
+
     return {"verdict": state_v, "signals": signals, "why": why,
             "review_first": review_first}
 
 
-def _evidence_row(signal: str, strength: str, finding: dict) -> dict:
+def _evidence_row(signal: str, strength: str, finding: dict, member: str = "") -> dict:
+    value = str(finding.get("value") or "")
+    if member:
+        value = f"[{member}] {value}"
     return {
         "signal": signal,
         "strength": strength,
         "source": str(finding.get("source") or ""),
         "kind": str(finding.get("kind") or ""),
-        "value": defang_text(str(finding.get("value") or ""))[:160],
+        "value": defang_text(value)[:160],
         "address": str(finding.get("address") or ""),
     }
 
 
-def _verdict_evidence(v4: dict) -> list[dict]:
+def _verdict_evidence(v4: dict, member_by_id: dict[str, str] | None = None) -> list[dict]:
     """Rows behind the verdict: critical/medium/unverified findings plus the LLM signal."""
+    member_by_id = member_by_id or {}
+
+    def members_for(finding: dict) -> str:
+        return member_by_id.get(str(finding.get("id") or ""), "")
+
     rows: list[dict] = []
     for finding in v4.get("critical_findings") or []:
         signal, strength = CRITICAL_TIERS.get(str(finding.get("tier") or ""),
                                               ("c2", "strong"))
-        rows.append(_evidence_row(signal, strength, finding))
+        rows.append(_evidence_row(signal, strength, finding, members_for(finding)))
     for finding in v4.get("medium_findings") or []:
-        rows.append(_evidence_row(str(finding.get("source") or "").lower(), "medium", finding))
+        rows.append(_evidence_row(str(finding.get("source") or "").lower(), "medium", finding,
+                                  members_for(finding)))
     for finding in v4.get("unverified_findings") or []:
-        rows.append(_evidence_row("unverified", "not evidence", finding))
+        rows.append(_evidence_row("unverified", "not evidence", finding, members_for(finding)))
     suspicious = _as_int((v4.get("counts") or {}).get("suspicious_functions"))
     if suspicious > 0:
         rows.append({"signal": "llm", "strength": "strong", "source": "llm",
@@ -215,6 +257,29 @@ def _llm_status(offset, trace_by_offset: dict, has_trace: bool) -> str:
     if suspicious is False:
         return "benign"
     return "unknown"
+
+
+def _container_section(state: dict, findings: list[dict]) -> dict:
+    """Container members for the report (names/notes defanged; raw values stay in state)."""
+    members = []
+    for member in state.get("container_members") or []:
+        if not isinstance(member, dict):
+            continue
+        members.append({
+            "name": defang_text(str(member.get("name") or "")),
+            "kind": str(member.get("kind") or ""),
+            "size": _as_int(member.get("size")),
+            "sha256": str(member.get("sha256") or ""),
+            "entropy": _as_float(member.get("entropy")),
+            "analyzed": bool(member.get("analyzed")),
+            "note": defang_text(str(member.get("note") or "")),
+        })
+    encrypted = sum(1 for f in findings
+                    if str(f.get("source") or "").lower() == "container"
+                    and str(f.get("kind") or "").lower() == "encrypted_payload")
+    return {"members": members,
+            "analyzed": sum(1 for m in members if m["analyzed"]),
+            "encrypted": encrypted}
 
 
 def build(state: dict, trace: dict | None = None) -> dict:
@@ -248,9 +313,11 @@ def build(state: dict, trace: dict | None = None) -> dict:
     has_trace = trace is not None
 
     # Base order: priority desc, then offset. Group by LLM status (stable inside each group).
+    # Code-less call-graph stubs (c_code "") are hidden from the analyst function table.
+    hidden_stubs = len(functions) - len(ghidra_funcs)
     prioritized = []
-    for f in sorted(functions, key=lambda x: (-(x.get("priority") or 0),
-                                              x.get("offset") or "")):
+    for f in sorted(ghidra_funcs, key=lambda x: (-(x.get("priority") or 0),
+                                                 x.get("offset") or "")):
         prioritized.append({
             "offset": f.get("offset"), "name": f.get("name"),
             "priority": f.get("priority", 0), "size": f.get("size", 0),
@@ -273,6 +340,9 @@ def build(state: dict, trace: dict | None = None) -> dict:
 
     v4 = state.get("verdict") or {}
     c2_review = _c2_review(v4, findings, functions)
+    container = _container_section(state, findings)
+    member_by_id = {str(f.get("finding_id")): str(f.get("member") or "")
+                    for f in findings if f.get("finding_id") and f.get("member")}
     state_v = None
     if v4:
         state_v = v4.get("verdict", "unknown")
@@ -308,8 +378,9 @@ def build(state: dict, trace: dict | None = None) -> dict:
             "unknown_reasons": [defang_text(x) for x in (v4.get("unknown_reasons") or [])],
             "next_actions": [defang_text(x) for x in (v4.get("next_actions") or [])],
         },
-        "analyst_summary": _analyst_summary(v4, state_v, c2_review),
-        "verdict_evidence": _verdict_evidence(v4),
+        "analyst_summary": _analyst_summary(v4, state_v, c2_review, findings, container),
+        "verdict_evidence": _verdict_evidence(v4, member_by_id),
+        "container": container,
         "tools": {
             "die": {"file_type": sample.get("file_type", "unknown"), "arch": sample.get("arch", "unknown"),
                     "packer": sample.get("packer", "unknown")},
@@ -333,6 +404,7 @@ def build(state: dict, trace: dict | None = None) -> dict:
             "ghidra": {
                 "function_count": len(functions), "decompiled": len(ghidra_funcs),
                 "call_edges": edges, "decompile_warnings": warnings,
+                "hidden_stubs": hidden_stubs,
                 "prioritized": prioritized[:FUNC_CAP],
             },
         },
@@ -417,6 +489,20 @@ def render_markdown(rep: dict) -> str:
     else:
         L.append("- (no evidence rows)")
 
+    container = rep.get("container") or {}
+    container_members = container.get("members") or []
+    if container_members:
+        L += ["", "## Container members",
+              f"- Executable members analyzed: {container.get('analyzed', 0)} of {len(container_members)}",
+              f"- Encrypted/compressed blobs: {container.get('encrypted', 0)}",
+              "", "| name | kind | size | sha256 | entropy | analyzed | note |",
+              "|---|---|---|---|---|---|---|"]
+        for m in container_members:
+            L.append(f"| {_md_cell(m.get('name'))} | {_md_cell(m.get('kind'))} | {m.get('size', 0)} | "
+                     f"`{_md_cell(str(m.get('sha256') or '')[:16])}` | "
+                     f"{_as_float(m.get('entropy')):.2f} | "
+                     f"{'yes' if m.get('analyzed') else 'no'} | {_md_cell(m.get('note'))} |")
+
     c2_review = v.get("c2_review") or {}
     c2_candidates = c2_review.get("candidates") or []
     if c2_candidates:
@@ -432,8 +518,10 @@ def render_markdown(rep: dict) -> str:
                      f"{_md_cell(c.get('reason'))} |")
 
     g = t["ghidra"]
+    hidden_stubs = int(g.get("hidden_stubs") or 0)
     L += ["", "## Functions",
           f"- Functions: {g['function_count']} (decompiled: {g['decompiled']})  |  call edges: {g['call_edges']}  |  decompile warnings: {g['decompile_warnings']}",
+          *([f"- {hidden_stubs} code-less import/thunk stub(s) hidden"] if hidden_stubs else []),
           "", "| offset | name | pri | size | interesting | LLM status | LLM summary |",
           "|---|---|---|---|---|---|---|"]
     for f in g["prioritized"][:25]:
@@ -570,6 +658,26 @@ def render_html(rep: dict) -> str:
                  else '<p class="empty">No evidence rows.</p>')
     parts.append("</section>")
 
+    container = rep.get("container") or {}
+    container_members = container.get("members") or []
+    if container_members:
+        parts.append('<section class="card"><h2>Container members</h2>')
+        parts.append(f'<p class="muted">Executable members analyzed: '
+                     f'{_esc(container.get("analyzed", 0))} of {len(container_members)}; '
+                     f'encrypted/compressed blobs: {_esc(container.get("encrypted", 0))}</p>')
+        container_rows = []
+        for m in container_members:
+            container_rows.append([
+                _esc(m.get("name")), _esc(m.get("kind")), _esc(m.get("size", 0)),
+                f"<code>{_esc(str(m.get('sha256') or '')[:16])}</code>",
+                f"{_as_float(m.get('entropy')):.2f}",
+                "yes" if m.get("analyzed") else "no",
+                _esc(m.get("note")),
+            ])
+        parts.append(_table(["Name", "Kind", "Size", "SHA-256 (16)", "Entropy", "Analyzed",
+                             "Note"], container_rows))
+        parts.append("</section>")
+
     c2_review = v.get("c2_review") or {}
     c2_rows = []
     for c in c2_review.get("candidates") or []:
@@ -594,6 +702,9 @@ def render_html(rep: dict) -> str:
                  f'decompiled: {_esc(g.get("decompiled", 0))}; '
                  f'call edges: {_esc(g.get("call_edges", 0))}; '
                  f'warnings: {_esc(g.get("decompile_warnings", 0))}</p>')
+    hidden_stubs = int(g.get("hidden_stubs") or 0)
+    if hidden_stubs:
+        parts.append(f'<p class="muted">{hidden_stubs} code-less import/thunk stub(s) hidden</p>')
     rows = []
     for fn in (g.get("prioritized") or [])[:100]:
         rows.append([f"<code>{_esc(fn.get('offset', ''))}</code>", _esc(fn.get("name", "")),

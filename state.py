@@ -118,6 +118,10 @@ class Finding(BaseModel):
                     "(ip/url/domain/email) cannot be found in the file bytes (UTF-8/UTF-16LE); "
                     "types that cannot be checked stay True.",
     )
+    member: str = Field(
+        default="",
+        description="Container member the finding comes from (empty: the sample itself).",
+    )
 
 
 class AgentState(BaseModel):
@@ -142,6 +146,10 @@ class AgentState(BaseModel):
     # capa outputs: MITRE ATT&CK tactics and function offsets
     capabilities: dict[str, Any] = Field(default_factory=dict)
 
+    # Analysis tool failures, e.g. "capa: ...", "yara: ...", "ghidra: ...";
+    # evidence from that tool is missing.
+    tool_errors: list[str] = Field(default_factory=list)
+
     # All deterministic findings (yara, capa, floss, entropy, import combo).
     # The LLM layer reads evidence directly from here.
     findings: list[Finding] = Field(default_factory=list)
@@ -152,6 +160,10 @@ class AgentState(BaseModel):
         default_factory=list,
         description="Target addresses the Capa node passes to Ghidra for decompilation.",
     )
+
+    # Extracted installer/archive members (container_node). One dict per member:
+    # name, size, kind, sha256, entropy, runtime, analyzed, note.
+    container_members: list[dict[str, Any]] = Field(default_factory=list)
 
     floss_hints: list[dict[str, Any]] = Field(
         default_factory=list,

@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -93,11 +94,56 @@ def _pyghidra_launcher(install_dir: str | None) -> str | None:
     return path if os.path.isfile(path) else None
 
 
+def _append_error(errors: list[str] | None, message: str) -> None:
+    """Records a Ghidra failure for the pipeline (``state.tool_errors``)."""
+    if errors is not None:
+        errors.append(f"ghidra: {message}")
+
+
+
+def _kill_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_process_group(
+    cmd: list[str], *, timeout: float, env: dict[str, str]
+) -> subprocess.CompletedProcess:
+    """Runs ``cmd`` in its own session and kills the whole process group when it ends.
+
+    ``subprocess.run`` only kills the direct child on timeout; the PyGhidra launcher spawns a
+    JVM and decompiler processes that would otherwise be orphaned (ppid 1) and keep using
+    gigabytes of memory. The group is also killed after a normal exit to reap stragglers.
+    Raises ``subprocess.TimeoutExpired`` like ``subprocess.run``.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc.pid)
+        proc.communicate()
+        raise
+    finally:
+        _kill_group(proc.pid)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
+
 def run_ghidra(
     file_path: str,
     hints: list[dict[str, Any]],
     findings: list[BaseModel | dict[str, Any]] | None = None,
     decoded_hints: list[dict[str, Any]] | None = None,
+    errors: list[str] | None = None,
 ) -> list[DecompiledFunction]:
     """Analyzes the target file with Ghidra; decompiles priority functions.
 
@@ -106,6 +152,9 @@ def run_ghidra(
     in function priority.
     ``decoded_hints``: FLOSS ``decoded_at``/``function`` metadata; used to bind decoded-only
     strings to functions.
+    ``errors``: when a list, a ``"ghidra: ..."`` message is appended on every failure
+    (missing analyzeHeadless, timeout, non-zero exit, missing/invalid out.json, unexpected
+    exception) so the caller can record that Ghidra evidence is missing.
 
     Ghidra is run even if ``hints`` and ``findings`` are empty; the script scans all
     functions and performs its own prioritization. It does not crash on error, timeout or
@@ -117,9 +166,9 @@ def run_ghidra(
     try:
         analyze_headless = _find_analyze_headless()
         if analyze_headless is None:
-            logger.error(
-                "[run_ghidra] analyzeHeadless not found (check PATH or GHIDRA_INSTALL_DIR)"
-            )
+            message = "analyzeHeadless not found (check PATH or GHIDRA_INSTALL_DIR)"
+            logger.error("[run_ghidra] %s", message)
+            _append_error(errors, message)
             return []
 
         temp_dir = temp.name
@@ -165,36 +214,31 @@ def run_ghidra(
             )
             cmd = [analyze_headless, *analyze_args]
 
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=GHIDRA_TIMEOUT_SECONDS,
-            check=False,
-            env=_ghidra_env(),
-        )
+        proc = _run_process_group(cmd, timeout=GHIDRA_TIMEOUT_SECONDS, env=_ghidra_env())
         if proc.returncode != 0:
             tail = (proc.stderr.strip() or proc.stdout.strip() or "no output")[-500:]
             logger.error(
                 "[run_ghidra] analyzeHeadless exited with code %s: %s", proc.returncode, tail
             )
+            _append_error(errors, f"analyzeHeadless exited with code {proc.returncode}: {tail}")
             return []
 
         if not os.path.isfile(out_json_path):
             # analyzeHeadless exits 0 even when the post-script fails; keep the tail for diagnosis.
             output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            errors = [ln.strip() for ln in output.splitlines()
-                      if re.search(r"Exception|Error|ERROR|SEVERE", ln) and not ln.lstrip().startswith("at ")]
-            detail = " | ".join(errors[:12])[:1500] or output[-800:] or "no output"
+            detail_lines = [ln.strip() for ln in output.splitlines()
+                            if re.search(r"Exception|Error|ERROR|SEVERE", ln)
+                            and not ln.lstrip().startswith("at ")]
+            detail = " | ".join(detail_lines[:12])[:1500] or output[-800:] or "no output"
             logger.error("[run_ghidra] Ghidra did not produce an output file (out.json): %s", detail)
+            _append_error(errors, f"Ghidra did not produce an output file (out.json): {detail}")
             return []
 
         with open(out_json_path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
         if not isinstance(raw, list):
             logger.error("[run_ghidra] out.json has an unexpected structure (not a list)")
+            _append_error(errors, "out.json has an unexpected structure (not a list)")
             return []
 
         functions: list[DecompiledFunction] = []
@@ -206,13 +250,21 @@ def run_ghidra(
         return functions
 
     except subprocess.TimeoutExpired:
-        logger.error("[run_ghidra] Ghidra did not finish within %d seconds (timeout)", GHIDRA_TIMEOUT_SECONDS)
+        message = f"Ghidra did not finish within {GHIDRA_TIMEOUT_SECONDS} seconds (timeout)"
+        logger.error("[run_ghidra] %s", message)
+        _append_error(errors, message)
     except FileNotFoundError as exc:
-        logger.error("[run_ghidra] analyzeHeadless or the target file was not found: %s", exc)
+        message = f"analyzeHeadless or the target file was not found: {exc}"
+        logger.error("[run_ghidra] %s", message)
+        _append_error(errors, message)
     except json.JSONDecodeError as exc:
-        logger.error("[run_ghidra] could not parse out.json: %s", exc)
+        message = f"could not parse out.json: {exc}"
+        logger.error("[run_ghidra] %s", message)
+        _append_error(errors, message)
     except Exception as exc:  # noqa: BLE001 - the workflow must never crash
-        logger.error("[run_ghidra] unexpected error: %s: %s", type(exc).__name__, exc)
+        message = f"unexpected error: {type(exc).__name__}: {exc}"
+        logger.error("[run_ghidra] %s", message)
+        _append_error(errors, message)
     finally:
         temp.cleanup()  # the temp folder + ghidra_input.json/out.json are always deleted
 

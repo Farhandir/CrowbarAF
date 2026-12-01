@@ -491,7 +491,7 @@ def compute_verdict(
         unknown_reasons.append("packed sample; analysis surface incomplete")
     elif tool_failures:
         verdict = UNKNOWN
-        unknown_reasons.append(f"{len(tool_failures)} tool failure(s)")
+        unknown_reasons.append(f"{len(tool_failures)} tool failure(s): " + "; ".join(tool_failures[:3]))
     elif analysis_failures:
         verdict = UNKNOWN
         unknown_reasons.append(f"{len(analysis_failures)} analysis failure(s)")
@@ -501,6 +501,13 @@ def compute_verdict(
     else:
         verdict = NO_EVIDENCE
         reasons.append("covered surface analyzed; no malicious evidence found")
+
+    # A failed tool (capa killed, YARA rules not compiled, Ghidra timeout) means its evidence is
+    # missing. It must be visible whatever the verdict; it can only make "no_evidence" unknown.
+    if tool_failures and verdict != UNKNOWN:
+        reasons.append(f"{len(tool_failures)} tool failure(s); their evidence is missing: "
+                       + "; ".join(tool_failures[:3]))
+        next_actions.append("inspect/re-run failed tools")
 
     # Tell the analyst why a sample with URL evidence is not malicious, and whether the URLs
     # are the deciding factor (old policy: a domain URL was a strong C2 signal).
@@ -532,6 +539,16 @@ def compute_verdict(
         (unknown_reasons if verdict == UNKNOWN else reasons).append(note)
         next_actions.append("recover the payload key from the script or analyze the payload "
                             "dynamically in a sandbox")
+    # Installer/SFX containers: high-entropy member blobs the static tools cannot open (the payload
+    # of many loaders). Explains a weak verdict; never counted as evidence.
+    blobs = [f for f in _unique_findings(findings)
+             if (f.source or "").lower() == "container"
+             and (f.kind or "").lower() == ENCRYPTED_PAYLOAD_KIND]
+    if blobs:
+        note = (f"{len(blobs)} encrypted/compressed blob(s) inside the container could not be "
+                "analyzed statically (not counted as evidence)")
+        (unknown_reasons if verdict == UNKNOWN else reasons).append(note)
+        next_actions.append("recover the container payload or analyze it dynamically in a sandbox")
 
     if verdict == UNKNOWN:
         if packed:
