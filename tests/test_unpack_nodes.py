@@ -322,7 +322,7 @@ class TestDeepInspectionDotnet:
         monkeypatch.setattr(nodes, "_extract_dotnet_source", lambda path: "")
         captured = {}
 
-        def fake_ghidra(path, hints, findings=None, decoded_hints=None):
+        def fake_ghidra(path, hints, findings=None, decoded_hints=None, errors=None):
             captured.update(path=path, hints=hints, findings=findings, decoded_hints=decoded_hints)
             return [DecompiledFunction(offset="0x1", c_code="x")]
 

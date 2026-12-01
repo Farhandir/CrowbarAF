@@ -148,7 +148,7 @@ class TestEntryNode:
         path.write_bytes(b"MZ")
         die = _parse_die_report(_die(OS_WIN64, {"type": "Packer", "name": "UPX"}))
         monkeypatch.setattr(nodes, "run_die", lambda p: die)
-        monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="": [])
+        monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="", errors=None: [])
 
         out = entry_node(AgentState(file_path=str(path)))
 
@@ -162,7 +162,7 @@ class TestEntryNode:
         path = tmp_path / "s.exe"
         path.write_bytes(b"x")
         monkeypatch.setattr(nodes, "run_die", lambda p: {"language": "C#", "detected": ".NET"})
-        monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="": [])
+        monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="", errors=None: [])
         out = entry_node(AgentState(file_path=str(path)))
         assert out["route_flag"] == out["sample"].route == "dotnet"
 
@@ -170,7 +170,7 @@ class TestEntryNode:
         path = tmp_path / "s.bin"
         path.write_bytes(b"x")
         monkeypatch.setattr(nodes, "run_die", lambda p: {})
-        monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="": [])
+        monkeypatch.setattr(nodes, "run_yara", lambda p, rules_dir="", errors=None: [])
         out = entry_node(AgentState(file_path=str(path)))
         sample = out["sample"]
         assert (sample.file_type, sample.arch, sample.packer) == ("unknown", "unknown", "unknown")
@@ -308,7 +308,7 @@ class TestHeaderArch:
         path = tmp_path / "a.elf"
         path.write_bytes(self._elf(8, big_endian=True))
         monkeypatch.setattr(nodes, "run_die", lambda _p: {"file_type": "ELF", "packer": "none"})
-        monkeypatch.setattr(nodes, "run_yara", lambda _p: [])
+        monkeypatch.setattr(nodes, "run_yara", lambda _p, **kwargs: [])
         out = entry_node(AgentState(file_path=str(path), sample=SampleInfo()))
         assert out["sample"].arch == "mips"
 

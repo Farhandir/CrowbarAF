@@ -8,6 +8,7 @@ from langgraph.graph.state import CompiledStateGraph
 from nodes import (
     ai_reverser_agent,
     ai_supervisor_agent,
+    container_node,
     db_writer_node,
     deep_inspection_node,
     entry_node,
@@ -45,6 +46,7 @@ def build_graph() -> CompiledStateGraph:
     graph.add_node("unpack_native_node", unpack_native_node)
     graph.add_node("static_feature_node", static_feature_node)
     graph.add_node("deep_inspection_node", deep_inspection_node)
+    graph.add_node("container_node", container_node)
     graph.add_node("script_analysis_node", script_analysis_node)
     graph.add_node("ioc_extractor_node", ioc_extractor_node)
     graph.add_node("ai_reverser_agent", ai_reverser_agent)
@@ -59,7 +61,10 @@ def build_graph() -> CompiledStateGraph:
         graph.add_edge(unpack, "static_feature_node")
 
     graph.add_edge("static_feature_node", "deep_inspection_node")
-    graph.add_edge("deep_inspection_node", "ioc_extractor_node")
+    # Installer/archive members are analyzed after the sample's own deep inspection,
+    # before IoC extraction, so all evidence lands in the same state.
+    graph.add_edge("deep_inspection_node", "container_node")
+    graph.add_edge("container_node", "ioc_extractor_node")
     # Script samples skip the binary tools (capa/FLOSS/pefile/Ghidra) entirely.
     graph.add_edge("script_analysis_node", "ioc_extractor_node")
     graph.add_edge("ioc_extractor_node", "ai_reverser_agent")

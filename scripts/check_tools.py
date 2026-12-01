@@ -38,6 +38,7 @@ BINARIES = (
     ("capa", "capa", False),
     ("floss", "FLOSS", False),
     ("upx", "UPX unpacker", False),
+    ("7z", "7-Zip (container/installer extraction)", False),
     ("readelf", "binutils readelf (ELF imports/entropy)", True),
     ("java", "Java runtime (Ghidra)", True),
     ("yara", "YARA CLI (optional; yara-python is enough)", False),

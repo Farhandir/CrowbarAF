@@ -128,3 +128,13 @@ def test_domain_url_plus_llm_suspicious_is_two_classes_without_c2():
     assert result["verdict"] == "malicious"
     assert result["counts"]["signals"] == ["llm", "url"]
     assert "c2" not in result["counts"]["signals"]
+
+
+def test_container_encrypted_blob_is_a_note_not_evidence():
+    blob = Finding(source="container", kind="encrypted_payload",
+                   value="degauss.ski (214005 bytes, entropy 7.98)", confidence=0.0)
+    result = compute_verdict([_fn()], [blob, CAPA], {"0x1": _benign()})
+    assert result["verdict"] == "needs_review"
+    assert result["counts"]["signals"] == ["capa"]
+    assert any("blob(s) inside the container" in r for r in result["reasons"])
+    assert any("container payload" in a for a in result["next_actions"])

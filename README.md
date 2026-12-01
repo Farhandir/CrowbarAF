@@ -384,6 +384,10 @@ export CROWBAR_CAPA_TIMEOUT=600
 export CROWBAR_FLOSS_TIMEOUT=600
 export CROWBAR_READELF_TIMEOUT=60
 export CROWBAR_SCRIPT_DEOBF=1           # static script deobfuscation (0 = off; nothing is executed)
+export CROWBAR_CONTAINER_MAX_ANALYZED=4 # PE/ELF container members analyzed with FLOSS/capa/Ghidra (YARA runs on all)
+export CROWBAR_CONTAINER_MAX_BYTES=314572800  # skip extraction above this total member size (bytes)
+export CROWBAR_CONTAINER_MAX_FILES=200  # skip extraction above this entry count
+export CROWBAR_CONTAINER_TIMEOUT=300    # 7-Zip extraction timeout (s)
 ```
 
 Measured on the local real-malware check (same deterministic state, same

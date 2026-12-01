@@ -88,6 +88,14 @@ from analyzers.capa_floss import (
     summarize_capa,
 )
 from analyzers.common import _unique
+from analyzers.container import (
+    Member,
+    encrypted_blobs,
+    extract_container,
+    is_container,
+    list_container,
+    select_members,
+)
 from analyzers.findings import (
     MAX_VERIFY_VALUES,
     VERIFIABLE_IOC_KINDS,
@@ -211,7 +219,8 @@ def entry_node(state: AgentState) -> dict[str, Any]:
 
     sha256 = compute_sha256(state.file_path)
     die_info = run_die(state.file_path)  # {} if the tool is missing/an error occurs
-    yara_results = run_yara(state.file_path)  # [] if no rules/library
+    yara_errors: list[str] = []
+    yara_results = run_yara(state.file_path, errors=yara_errors)  # [] if no rules/library
 
     # Script samples are recognized up front so they never reach the binary tools
     # (capa/FLOSS/pefile in static_feature_node or Ghidra in deep_inspection_node).
@@ -234,13 +243,16 @@ def entry_node(state: AgentState) -> dict[str, Any]:
         }
     )
 
-    return {
+    result: dict[str, Any] = {
         "sample": updated_sample,
         "route_flag": route,
         "yara_results": yara_results,
         # fast_track skips static_feature_node; YARA evidence should still reach findings
         "findings": merge_findings(state.findings, yara_findings(yara_results)),
     }
+    if yara_errors:
+        result["tool_errors"] = list(state.tool_errors) + yara_errors
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -420,7 +432,7 @@ def static_feature_node(state: AgentState) -> dict[str, Any]:
         tlsh_hash=tlsh_hash,
     )
 
-    return {
+    result: dict[str, Any] = {
         "extracted_strings": extracted_strings,
         "capabilities": capabilities,
         "ghidra_hints": ghidra_hints,
@@ -432,6 +444,10 @@ def static_feature_node(state: AgentState) -> dict[str, Any]:
             {h["value"] for h in floss_hints if isinstance(h, dict) and isinstance(h.get("value"), str)},
         ),
     }
+    capa_error = capabilities.get("error") if isinstance(capabilities, dict) else None
+    if capa_error:
+        result["tool_errors"] = list(state.tool_errors) + [f"capa: {capa_error}"]
+    return result
 
 
 def _syscall_findings(result):
@@ -485,12 +501,16 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
             return {"source_code": [func]}
 
         logger.warning("[deep_inspection_node] .NET source unavailable; native Ghidra fallback")
+        ghidra_errors: list[str] = []
         result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
-                            decoded_hints=list(getattr(state, "floss_hints", []) or []))
+                            decoded_hints=list(getattr(state, "floss_hints", []) or []),
+                            errors=ghidra_errors)
         out: dict[str, Any] = {"source_code": result, "route_flag": "native"}
         new_findings = _syscall_findings(result)
         if new_findings:
             out["findings"] = merge_findings(state.findings, new_findings)
+        if ghidra_errors:
+            out["tool_errors"] = list(state.tool_errors) + ghidra_errors
         return out
 
     if state.source_code or state.route_flag != "native":
@@ -501,12 +521,227 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
         )
         return {}
 
+    ghidra_errors = []
     result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
-                        decoded_hints=list(getattr(state, "floss_hints", []) or []))
+                        decoded_hints=list(getattr(state, "floss_hints", []) or []),
+                        errors=ghidra_errors)
+    out = {"source_code": result}
     new_findings = _syscall_findings(result)
     if new_findings:
-        return {"source_code": result, "findings": merge_findings(state.findings, new_findings)}
-    return {"source_code": result}
+        out["findings"] = merge_findings(state.findings, new_findings)
+    if ghidra_errors:
+        out["tool_errors"] = list(state.tool_errors) + ghidra_errors
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Container (installer/archive) members: static analysis inside the same run
+# --------------------------------------------------------------------------- #
+CONTAINER_MAX_ANALYZED = int(os.environ.get("CROWBAR_CONTAINER_MAX_ANALYZED", "4"))
+
+
+def _prefix_member_offsets(member_name: str, values: list[str]) -> list[str]:
+    """Prefixes offset-like entries (``0x...``) with the member name."""
+    return [
+        f"{member_name}!{value}" if isinstance(value, str) and value.startswith("0x") else value
+        for value in values
+    ]
+
+
+def _attribute_member_functions(
+    functions: list[DecompiledFunction], member_name: str
+) -> list[DecompiledFunction]:
+    """Tags Ghidra output with the member name so offsets stay unique across members."""
+    out: list[DecompiledFunction] = []
+    for fn in functions:
+        update: dict[str, Any] = {
+            "callees": _prefix_member_offsets(member_name, list(fn.callees)),
+            "xrefs": _prefix_member_offsets(member_name, list(fn.xrefs)),
+        }
+        if fn.offset:
+            update["offset"] = f"{member_name}!{fn.offset}"
+        if fn.name:
+            update["name"] = f"{member_name}!{fn.name}"
+        out.append(fn.model_copy(update=update))
+    return out
+
+
+def _attribute_member_findings(findings: list[Finding], member_name: str) -> list[Finding]:
+    """Tags findings with the member name; member addresses get the same prefix as functions."""
+    out: list[Finding] = []
+    for finding in findings:
+        update: dict[str, Any] = {"member": member_name}
+        if finding.address:
+            update["address"] = f"{member_name}!{finding.address}"
+        out.append(finding.model_copy(update=update))
+    return out
+
+
+def _member_tool_error(tool: str, member_name: str, message: str) -> str:
+    """Adds the member name to a tool error already prefixed with ``"<tool>: "``."""
+    prefix = f"{tool}: "
+    body = message[len(prefix):] if message.startswith(prefix) else message
+    return f"{prefix}{member_name}: {body}"
+
+
+def _member_note(member: Member, analyzed_names: set[str], encrypted_names: set[str]) -> str:
+    """One-line explanation for the report (why a member was or was not analyzed)."""
+    if member.name in encrypted_names:
+        return "encrypted blob, not analyzable statically"
+    if member.kind in ("pe", "elf"):
+        if member.name in analyzed_names:
+            return "analyzed: yara, floss, capa, ghidra"
+        if member.runtime:
+            return "runtime library (ordered last)"
+        return "yara only"
+    if member.kind == "script":
+        return "script, not analyzed"
+    return "data"
+
+
+def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]) -> None:
+    """Fills ``out`` with member findings/functions; returns early for non-container samples."""
+    if get_tool_profile() == "core" or state.route_flag != "native":
+        return
+
+    listing = list_container(state.file_path)
+    if not is_container(listing):
+        return
+
+    # From here on the sample is a container: keep a partial result in ``out`` so an
+    # unexpected error still returns the state that was already collected.
+    out["findings"] = list(state.findings)
+    out["source_code"] = list(state.source_code)
+    out["container_members"] = []
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+        members, extract_errors = extract_container(
+            state.file_path, os.path.join(tmpdir, "members"), listing
+        )
+        errors.extend(extract_errors)
+
+        analyzed = select_members(members, CONTAINER_MAX_ANALYZED)
+        analyzed_names = {member.name for member in analyzed}
+        encrypted = encrypted_blobs(members)
+        encrypted_names = {member.name for member in encrypted}
+
+        member_findings: list[Finding] = []
+        member_functions: list[DecompiledFunction] = []
+
+        # YARA runs on every executable member, including those beyond the analysis cap.
+        for member in members:
+            if member.kind not in ("pe", "elf"):
+                continue
+            yara_errors: list[str] = []
+            matches = run_yara(member.path, errors=yara_errors)
+            errors.extend(_member_tool_error("yara", member.name, m) for m in yara_errors)
+            member_findings.extend(finalize_findings(
+                _attribute_member_findings(yara_findings(matches), member.name), member.path
+            ))
+
+        for member in analyzed:
+            floss_iocs, floss_hints = run_floss_with_hints(member.path)
+            capabilities, capa_hints = run_capa(member.path)
+            capabilities, capa_hints = _filter_trivial_capa(capabilities, capa_hints)
+            imports = extract_imports(member.path)
+            import_combos = match_import_combos(imports)
+
+            # YARA findings for this member were already added above.
+            findings_for_member = build_findings(
+                yara_results=[],
+                capabilities=capabilities,
+                ghidra_hints=capa_hints,
+                import_combos=import_combos,
+                entropy={},
+                ioc_strings=floss_iocs,
+            )
+            dynamic_values = {
+                hint["value"] for hint in floss_hints
+                if isinstance(hint, dict) and isinstance(hint.get("value"), str)
+            }
+            # Text IoCs are verified against the MEMBER bytes, not the container.
+            findings_for_member = finalize_findings(
+                findings_for_member, member.path, dynamic_values
+            )
+
+            ghidra_errors: list[str] = []
+            functions = run_ghidra(
+                member.path,
+                capa_hints,
+                findings_for_member,
+                decoded_hints=floss_hints,
+                errors=ghidra_errors,
+            )
+            functions = _attribute_member_functions(functions, member.name)
+
+            # Hints stay member-local; attribution (member name on every finding/address)
+            # happens only now, so finding IDs are recomputed for the prefixed address.
+            attributed = _attribute_member_findings(findings_for_member, member.name)
+            attributed.extend(_attribute_member_findings(_syscall_findings(functions), member.name))
+            member_findings.extend(finalize_findings(attributed, member.path, dynamic_values))
+            member_functions.extend(functions)
+
+            capa_error = capabilities.get("error") if isinstance(capabilities, dict) else None
+            if capa_error:
+                errors.append(_member_tool_error("capa", member.name, str(capa_error)))
+            errors.extend(
+                _member_tool_error("ghidra", member.name, message) for message in ghidra_errors
+            )
+
+        # High-entropy data blobs explain why a container payload could not be analyzed;
+        # they are context, never evidence (confidence 0.0).
+        encrypted_findings = [
+            Finding(
+                source="container",
+                kind="encrypted_payload",
+                value=f"{m.name} ({m.size} bytes, entropy {m.entropy:.2f})",
+                member=m.name,
+                confidence=0.0,
+            )
+            for m in encrypted
+        ]
+        member_findings.extend(finalize_findings(encrypted_findings, state.file_path))
+
+        out["source_code"] = [*state.source_code, *member_functions]
+        out["findings"] = merge_findings(state.findings, member_findings)
+        out["container_members"] = [
+            {
+                "name": member.name,
+                "size": member.size,
+                "kind": member.kind,
+                "sha256": member.sha256,
+                "entropy": member.entropy,
+                "runtime": member.runtime,
+                "analyzed": member.name in analyzed_names,
+                "note": _member_note(member, analyzed_names, encrypted_names),
+            }
+            for member in members
+        ]
+
+
+def container_node(state: AgentState) -> dict[str, Any]:
+    """Detects an installer/archive container and statically analyzes its members.
+
+    The sample itself is never executed; 7-Zip only extracts the members into a temporary
+    directory that is always removed. Members are analyzed with the same tools as a normal
+    sample (YARA on every PE/ELF member; FLOSS/capa/Ghidra on the selected ones) and the
+    results join the same state: one analysis, one verdict. Member findings/functions keep
+    the member name (``"<member>!0x401000"``) so attribution is unambiguous.
+
+    Returns ``{}`` for the core profile, non-native routes and non-container files.
+    Never raises: unexpected errors are reported as ``"container: <Type>: <msg>"``.
+    """
+    logger.info("[container_node]")
+    out: dict[str, Any] = {}
+    errors: list[str] = []
+    try:
+        _analyze_container(state, out, errors)
+    except Exception as exc:  # noqa: BLE001 - an unexpected error must not bring down the analysis
+        logger.warning("[container_node] unexpected error: %s: %s", type(exc).__name__, exc)
+        errors.append(f"container: {type(exc).__name__}: {exc}")
+    if errors:
+        out["tool_errors"] = list(state.tool_errors) + errors
+    return out
 
 
 # --------------------------------------------------------------------------- #
