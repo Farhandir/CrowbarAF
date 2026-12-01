@@ -26,7 +26,9 @@ class TestRunYaraErrors:
         assert errors[0].startswith("yara: ")
         assert "rules directory not found" in errors[0]
 
-    def test_configured_dir_without_rules_is_recorded(self, tmp_path) -> None:
+    def test_configured_dir_without_rules_is_recorded(self, tmp_path, monkeypatch) -> None:
+        # A fake module keeps the test independent of yara-python being installed (CI has none).
+        monkeypatch.setitem(sys.modules, "yara", types.ModuleType("yara"))
         errors: list[str] = []
         assert run_yara("x.exe", str(tmp_path), errors=errors) == []
         assert len(errors) == 1
