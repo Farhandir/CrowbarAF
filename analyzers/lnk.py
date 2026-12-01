@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import re
 import struct
+import uuid
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ LNK_HEADER_SIZE = 0x4C
 MAX_LNK_BYTES = 4 * 1024 * 1024
 MAX_LNK_STRING_CHARS = 32768
 MAX_EXTRA_BLOCKS = 64
+MAX_SHELL_ITEMS = 64
 
 # LinkFlags
 HAS_LINK_TARGET_ID_LIST = 0x00000001
@@ -48,6 +50,18 @@ _ENVIRONMENT_VARIABLE_DATA_BLOCK = 0xA0000001
 _ICON_ENVIRONMENT_DATA_BLOCK = 0xA0000007
 _TARGET_ANSI_SIZE = 260
 _TARGET_UNICODE_SIZE = 520
+
+# LinkTargetIDList / shell item structures (MS-SHLLINK 2.2 + Windows shell item formats).
+_MY_COMPUTER_GUID = "{20d04fe0-3aea-1069-a2d8-08002b30309d}"
+_ROOT_FOLDER_ITEM_MIN_BYTES = 18  # type + sort index + CLSID
+_VOLUME_NAME_MAX_BYTES = 20
+# Some 0x2x items (e.g. 0x2E) carry a GUID instead of a drive string.
+_VOLUME_DRIVE_RE = re.compile(r"^[A-Za-z]:\\?$")
+_FILE_ENTRY_HEADER_BYTES = 12  # type + unknown + file size + DOS time + attributes
+_EXTENSION_BLOCK_SIGNATURE = b"\x04\x00\xef\xbe"
+_EXTENSION_BLOCK_MIN_BYTES = 8  # size + version + signature
+_CFSF_SIGNATURE = b"CFSF"
+_UNSUPPORTED_DELEGATE_NOTE = "unsupported delegate item"
 
 # Suspicion heuristics
 LOLBIN_NAMES = frozenset({
@@ -97,6 +111,8 @@ class LnkInfo:
     flags: int = 0
     target_path: str = ""
     env_target: str = ""
+    idlist_path: str = ""
+    idlist_root_guid: str = ""
     name: str = ""
     relative_path: str = ""
     working_dir: str = ""
@@ -128,6 +144,28 @@ def _decode(raw: bytes, unicode: bool) -> str:
     return raw.decode("utf-16-le" if unicode else "cp1252", errors="replace")
 
 
+def _scan_nul_terminated(
+    data: bytes, start: int, end: int, *, unicode: bool
+) -> tuple[int, bool]:
+    """Scans a NUL-terminated string; returns (content end offset, terminated)."""
+    width = 2 if unicode else 1
+    end = min(end, len(data))
+    if start < 0 or start >= end:
+        return max(start, 0), False
+    # One extra code unit lets a string of exactly MAX_LNK_STRING_CHARS keep its terminator.
+    window_end = min(end, start + (MAX_LNK_STRING_CHARS + 1) * width)
+    index = start
+    while index + width <= window_end:
+        if unicode:
+            if data[index] == 0 and data[index + 1] == 0:
+                return index, True
+        elif data[index] == 0:
+            return index, True
+        index += width
+    content_end = min(index, start + MAX_LNK_STRING_CHARS * width)
+    return content_end, False
+
+
 def _read_nul_terminated(
     data: bytes,
     start: int,
@@ -142,25 +180,14 @@ def _read_nul_terminated(
     if start < 0 or start >= end:
         return ""
     width = 2 if unicode else 1
-    # One extra code unit lets a string of exactly MAX_LNK_STRING_CHARS keep its terminator.
     window_end = min(end, start + (MAX_LNK_STRING_CHARS + 1) * width)
-    window = data[start:window_end]
-    limit = len(window) - (len(window) % width)
-    terminator = limit
-    for index in range(0, limit, width):
-        if unicode:
-            if window[index] == 0 and window[index + 1] == 0:
-                terminator = index
-                break
-        elif window[index] == 0:
-            terminator = index
-            break
-    if terminator == limit:
+    content_end, terminated = _scan_nul_terminated(data, start, end, unicode=unicode)
+    if not terminated:
         if window_end < end:
             notes.append(f"{label} truncated to {MAX_LNK_STRING_CHARS} chars")
         else:
             notes.append(f"{label} is not NUL-terminated")
-    return _decode(window[:terminator], unicode)[:MAX_LNK_STRING_CHARS]
+    return _decode(data[start:content_end], unicode)[:MAX_LNK_STRING_CHARS]
 
 
 def _read_link_info_string(
@@ -360,6 +387,214 @@ def _parse_extra_data(data: bytes, start: int, info: LnkInfo) -> None:
         info.notes.append("truncated ExtraData terminal block")
 
 
+def _format_guid(raw: bytes) -> str:
+    """Formats a 16-byte little-endian GUID as a canonical lowercase ``{...}`` string."""
+    return "{" + str(uuid.UUID(bytes_le=bytes(raw))) + "}"
+
+
+def _long_name_offset(version: int) -> int | None:
+    """Returns the long-name offset inside a BEEF0004 extension block, when present."""
+    if version >= 9:
+        return 46
+    if version == 8:
+        return 42
+    if version == 7:
+        return 38
+    if 3 <= version < 7:
+        return 20
+    return None
+
+
+def _read_extension_long_name(
+    data: bytes, start: int, end: int, info: LnkInfo, label: str = "long name"
+) -> str:
+    """Finds a BEEF0004 extension block in ``[start, end)`` and returns its long name."""
+    position = start
+    while position + 4 <= end:
+        signature = data.find(_EXTENSION_BLOCK_SIGNATURE, position, end)
+        if signature < 0:
+            return ""
+        position = signature + 1
+        block_start = signature - 4
+        if block_start < start:
+            continue
+        size = _u16(data, block_start)
+        version = _u16(data, block_start + 2)
+        if size is None or version is None or size < _EXTENSION_BLOCK_MIN_BYTES:
+            info.notes.append("invalid shell item extension block")
+            return ""
+        block_end = block_start + size
+        if block_end > end:
+            info.notes.append("shell item extension block extends past the item")
+            block_end = end
+        name_offset = _long_name_offset(version)
+        if name_offset is None:
+            return ""
+        name_start = block_start + name_offset
+        if name_start >= block_end:
+            info.notes.append(
+                f"long name offset {name_offset} past the extension block"
+            )
+            return ""
+        name = _read_nul_terminated(
+            data, name_start, block_end, unicode=True, label=label, notes=info.notes
+        )
+        if name and name.isprintable():
+            return name
+        return ""
+    return ""
+
+
+def _parse_file_entry_item(
+    data: bytes, start: int, end: int, info: LnkInfo
+) -> tuple[str, str, bool]:
+    """Parses a 0x30..0x3F file entry; returns (root, component, stop)."""
+    if end - start < _FILE_ENTRY_HEADER_BYTES:
+        info.notes.append("truncated file entry shell item")
+        return "", "", True
+    type_byte = data[start]
+    unicode_name = bool(type_byte & 0x04)
+    name_start = start + _FILE_ENTRY_HEADER_BYTES
+    primary = _read_nul_terminated(
+        data, name_start, end, unicode=unicode_name, label="shell item name", notes=info.notes
+    )
+    content_end, terminated = _scan_nul_terminated(data, name_start, end, unicode=unicode_name)
+    name_end = content_end
+    if terminated:
+        name_end += 2 if unicode_name else 1
+    if not unicode_name and (name_end - name_start) % 2:
+        name_end += 1
+    name_end = min(name_end, end)
+    long_name = _read_extension_long_name(data, name_end, end, info) if name_end < end else ""
+    if long_name and long_name.isprintable():
+        return "", long_name, False
+    return "", primary, False
+
+
+def _parse_shell_item(data: bytes, start: int, end: int, info: LnkInfo) -> tuple[str, str, bool]:
+    """Parses one shell item; returns ``(root, component, stop)``."""
+    if start >= end:
+        info.notes.append("empty shell item")
+        return "", "", False
+    type_byte = data[start]
+
+    if type_byte == 0x1F:  # root folder
+        if end - start < _ROOT_FOLDER_ITEM_MIN_BYTES:
+            info.notes.append("truncated root folder shell item")
+            return "", "", True
+        guid = _format_guid(data[start + 2:start + 18])
+        if guid != _MY_COMPUTER_GUID:
+            info.idlist_root_guid = guid
+        return "", "", False
+
+    if 0x20 <= type_byte <= 0x2F:  # volume
+        drive_end = min(end, start + 1 + _VOLUME_NAME_MAX_BYTES)
+        drive = _read_nul_terminated(
+            data, start + 1, drive_end, unicode=False, label="volume name", notes=info.notes
+        )
+        if not drive:
+            info.notes.append("empty volume shell item")
+            return "", "", False
+        if not _VOLUME_DRIVE_RE.match(drive):
+            info.notes.append(
+                f"volume shell item without drive letter (type 0x{type_byte:02X})"
+            )
+            return "", "", False
+        if not drive.endswith("\\"):
+            drive += "\\"
+        return drive, "", False
+
+    if 0x30 <= type_byte <= 0x3F:  # file entry (0x31 directory, 0x32 file, ...)
+        return _parse_file_entry_item(data, start, end, info)
+
+    if 0x40 <= type_byte <= 0x4F:  # network location
+        if end - start < 2:
+            info.notes.append("truncated network location shell item")
+            return "", "", True
+        location = _read_nul_terminated(
+            data, start + 2, end, unicode=False, label="network location", notes=info.notes
+        )
+        if not location:
+            info.notes.append("empty network location shell item")
+            return "", "", False
+        return location, "", False
+
+    if type_byte == 0x74:  # delegate item (UsersFilesFolder / CFSF)
+        if _CFSF_SIGNATURE in data[start:end]:
+            name = _read_extension_long_name(data, start, end, info, label="delegate long name")
+            if name and name.isprintable():
+                return "", name, False
+        info.notes.append(_UNSUPPORTED_DELEGATE_NOTE)
+        return "", "", False
+
+    info.notes.append(f"unsupported shell item type 0x{type_byte:02X}")
+    return "", "", False
+
+
+def _assemble_idlist_path(root: str, components: list[str], notes: list[str]) -> str:
+    """Joins the drive/network root and path components without doubled backslashes."""
+    trimmed_components = [component.strip("\\") for component in components]
+    trimmed_components = [component for component in trimmed_components if component]
+    if root:
+        if trimmed_components:
+            path = "\\".join([root.rstrip("\\"), *trimmed_components])
+        else:
+            path = root
+    else:
+        path = "\\".join(trimmed_components)
+    if len(path) > MAX_LNK_STRING_CHARS:
+        notes.append(f"IDList path truncated to {MAX_LNK_STRING_CHARS} chars")
+        path = path[:MAX_LNK_STRING_CHARS]
+    return path
+
+
+def _parse_idlist(data: bytes, start: int, end: int, info: LnkInfo) -> None:
+    """Walks a LinkTargetIDList best-effort; malformed input stops the walk."""
+    offset = start
+    root = ""
+    components: list[str] = []
+    items = 0
+    terminated = False
+    stopped = False
+    while offset + 2 <= end:
+        size = _u16(data, offset)
+        if size is None:
+            info.notes.append("truncated shell item size")
+            stopped = True
+            break
+        if size == 0:  # normal IDList terminator
+            terminated = True
+            break
+        if size < 2:
+            info.notes.append(f"invalid shell item size {size}")
+            stopped = True
+            break
+        if items >= MAX_SHELL_ITEMS:
+            info.notes.append(f"shell item limit ({MAX_SHELL_ITEMS}) reached")
+            stopped = True
+            break
+        item_end = offset + size
+        if item_end > end:
+            info.notes.append(f"shell item size {size} extends past the end of the IDList")
+            stopped = True
+            break
+        item_root, component, stop = _parse_shell_item(data, offset + 2, item_end, info)
+        if item_root:
+            root = item_root
+            if 0x40 <= data[offset + 2] <= 0x4F:
+                components.clear()  # a network location is a root: it replaces earlier parts
+        elif component:
+            components.append(component)
+        items += 1
+        offset = item_end
+        if stop:
+            stopped = True
+            break
+    if not terminated and not stopped:
+        info.notes.append("LinkTargetIDList is not terminated")
+    info.idlist_path = _assemble_idlist_path(root, components, info.notes)
+
+
 def _parse(data: bytes, info: LnkInfo) -> None:
     """Walks the header, IDList, LinkInfo, StringData and ExtraData structures."""
     if len(data) < LNK_HEADER_SIZE:
@@ -382,10 +617,13 @@ def _parse(data: bytes, info: LnkInfo) -> None:
             info.notes.append("truncated LinkTargetIDList size")
             return
         offset += 2
-        if offset + idlist_size > len(data):
+        idlist_end = offset + idlist_size
+        if idlist_end > len(data):
             info.notes.append("truncated LinkTargetIDList")
+            _parse_idlist(data, offset, len(data), info)
             return
-        offset += idlist_size  # shell items are intentionally not parsed
+        _parse_idlist(data, offset, idlist_end, info)
+        offset = idlist_end
 
     if info.flags & HAS_LINK_INFO:
         offset = _parse_link_info(data, offset, info)
@@ -414,9 +652,13 @@ def parse_lnk(data: bytes) -> LnkInfo:
 # --------------------------------------------------------------------------- #
 # Derived values / suspicion heuristics
 # --------------------------------------------------------------------------- #
-def _effective_target(info: LnkInfo) -> str:
+def effective_target(info: LnkInfo) -> str:
     """Returns the target the shell would use (environment variable text stays literal)."""
-    return info.env_target or info.target_path or info.relative_path
+    return info.env_target or info.target_path or info.idlist_path or info.relative_path
+
+
+# Compatibility alias for the previous private helper.
+_effective_target = effective_target
 
 
 def _basename(path: str) -> str:
@@ -427,7 +669,7 @@ def _basename(path: str) -> str:
 
 def _is_lolbin(info: LnkInfo) -> bool:
     """True when the effective target basename is a known LOLBin."""
-    return _basename(_effective_target(info)) in LOLBIN_NAMES
+    return _basename(effective_target(info)) in LOLBIN_NAMES
 
 
 def _arguments_are_padded(arguments: str) -> bool:
@@ -468,6 +710,7 @@ def lnk_suspicious_reasons(info: LnkInfo) -> list[str]:
     if (
         not info.target_path
         and not info.env_target
+        and not info.idlist_path
         and not info.relative_path
         and info.arguments
     ):

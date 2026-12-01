@@ -9,6 +9,7 @@ from __future__ import annotations
 import random
 import struct
 import time
+import uuid
 
 import pytest
 
@@ -16,6 +17,7 @@ from analyzers.lnk import (
     LNK_CLSID,
     MAX_LNK_STRING_CHARS,
     LnkInfo,
+    effective_target,
     lnk_command_line,
     lnk_suspicious_reasons,
     parse_lnk,
@@ -86,6 +88,89 @@ def _extra_block(signature: int, ansi: str = "", unicode_text: str = "") -> byte
     unicode_field = unicode_text.encode("utf-16-le")[:518].ljust(520, b"\x00")
     payload = ansi_field + unicode_field
     return struct.pack("<II", 8 + len(payload), signature) + payload
+
+
+# --------------------------------------------------------------------------- #
+# Synthetic shell items (LinkTargetIDList)
+# --------------------------------------------------------------------------- #
+MY_COMPUTER_GUID = "{20d04fe0-3aea-1069-a2d8-08002b30309d}"
+OTHER_ROOT_GUID = "{00021401-0000-0000-c000-000000000046}"
+EXTENSION_BLOCK_SIGNATURE = 0xBEEF0004
+
+
+def _shell_item(data: bytes) -> bytes:
+    """Wraps shell item data in its u16 ItemIDSize (size includes the size field)."""
+    return struct.pack("<H", 2 + len(data)) + data
+
+
+def _guid_bytes_le(guid: str) -> bytes:
+    """Encodes a canonical GUID string in the shell item little-endian layout."""
+    return uuid.UUID(guid.strip("{}")).bytes_le
+
+
+def build_root_item(guid: str) -> bytes:
+    """Builds a 0x1F root folder shell item (sort index + CLSID)."""
+    return _shell_item(b"\x1f\x50" + _guid_bytes_le(guid))
+
+
+def build_volume_item(drive: str = "C:\\") -> bytes:
+    """Builds a 0x2F volume shell item carrying an ASCII drive string."""
+    return _shell_item(b"\x2f" + drive.encode("cp1252") + b"\x00")
+
+
+def build_volume_guid_item(guid: str) -> bytes:
+    """Builds a 0x2E volume shell item carrying a GUID instead of a drive string."""
+    return _shell_item(b"\x2e" + _guid_bytes_le(guid))
+
+
+def build_extension_block(long_name: str, version: int = 9) -> bytes:
+    """Builds a BEEF0004 extension block placing the long name at the versioned offset."""
+    if version >= 9:
+        name_offset = 46
+    elif version == 8:
+        name_offset = 42
+    elif version == 7:
+        name_offset = 38
+    else:
+        name_offset = 20
+    body = struct.pack("<I", EXTENSION_BLOCK_SIGNATURE).ljust(name_offset - 4, b"\x00")
+    body += long_name.encode("utf-16-le") + b"\x00\x00"
+    return struct.pack("<HH", 4 + len(body), version) + body
+
+
+def build_file_item(
+    name: str,
+    long_name: str | None = None,
+    ext_version: int = 9,
+    is_dir: bool = False,
+    unicode_primary: bool = False,
+) -> bytes:
+    """Builds a 0x31/0x32 file entry shell item with an optional extension block."""
+    type_byte = 0x31 if is_dir else 0x32
+    if unicode_primary:
+        type_byte |= 0x04
+    attributes = 0x10 if is_dir else 0x20
+    header = struct.pack("<BBIIH", type_byte, 0, 0, 0, attributes)
+    if unicode_primary:
+        primary = name.encode("utf-16-le") + b"\x00\x00"
+    else:
+        primary = name.encode("cp1252") + b"\x00"
+        if len(primary) % 2:
+            primary += b"\x00"
+    data = header + primary
+    if long_name is not None:
+        data += build_extension_block(long_name, ext_version)
+    return _shell_item(data)
+
+
+def build_network_item(location: str) -> bytes:
+    """Builds a 0x43 network location shell item (flags + ASCII UNC path)."""
+    return _shell_item(b"\x43\x01" + location.encode("cp1252") + b"\x00")
+
+
+def build_idlist(items: list[bytes]) -> bytes:
+    """Concatenates shell items and appends the u16 IDList terminator."""
+    return b"".join(items) + b"\x00\x00"
 
 
 def _header(
@@ -284,6 +369,272 @@ def test_idlist_is_skipped():
     assert info.flags & HAS_LINK_TARGET_ID_LIST
     assert info.target_path == "C:\\Windows\\System32\\cmd.exe"
     assert info.arguments == "/c calc"
+
+
+# --------------------------------------------------------------------------- #
+# LinkTargetIDList (shell item list) parsing
+# --------------------------------------------------------------------------- #
+def test_idlist_only_target_path_and_heuristics():
+    idlist = build_idlist([
+        build_root_item(MY_COMPUTER_GUID),
+        build_volume_item("C:\\"),
+        build_file_item("WINDOW~1", long_name="Windows", is_dir=True),
+        build_file_item("SYSTEM~1", long_name="System32", is_dir=True),
+        build_file_item("CMD.EXE", long_name="cmd.exe"),
+    ])
+    data = build_lnk(idlist=idlist, args="/c calc")
+
+    info = parse_lnk(data)
+
+    assert info.notes == []
+    assert info.target_path == ""
+    assert info.env_target == ""
+    assert info.idlist_path == "C:\\Windows\\System32\\cmd.exe"
+    assert info.idlist_root_guid == ""  # My Computer contributes no diagnostics
+    assert effective_target(info) == "C:\\Windows\\System32\\cmd.exe"
+    assert "lolbin target" in lnk_suspicious_reasons(info)
+    assert lnk_command_line(info).startswith("C:\\Windows\\System32\\cmd.exe")
+
+
+def test_idlist_long_name_is_preferred_over_8_3_primary():
+    idlist = build_idlist([
+        build_volume_item("C:\\"),
+        build_file_item("WINDOW~1", long_name="WindowsPowerShell", is_dir=True),
+        build_file_item("V1~1.0", long_name="v1.0", is_dir=True),
+        build_file_item("POWERS~1.EXE", long_name="powershell.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "C:\\WindowsPowerShell\\v1.0\\powershell.exe"
+
+
+@pytest.mark.parametrize("version", [3, 7, 8, 9])
+def test_idlist_extension_block_versions_place_the_long_name(version):
+    idlist = build_idlist([
+        build_volume_item("C:\\"),
+        build_file_item("OLDNAME.EXE", long_name="NewName.exe", ext_version=version),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.notes == []
+    assert info.idlist_path == "C:\\NewName.exe"
+
+
+def test_idlist_without_extension_block_uses_primary_name():
+    idlist = build_idlist([
+        build_volume_item("C:\\"),
+        build_file_item("cmd.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "C:\\cmd.exe"
+
+
+def test_idlist_unicode_primary_name():
+    idlist = build_idlist([
+        build_volume_item("C:\\"),
+        build_file_item("powershell.exe", unicode_primary=True),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "C:\\powershell.exe"
+    assert info.notes == []
+
+
+def test_idlist_network_location_is_a_root():
+    idlist = build_idlist([
+        build_network_item("\\\\server\\share"),
+        build_file_item("x.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "\\\\server\\share\\x.exe"
+    assert info.notes == []
+
+
+def test_idlist_network_location_replaces_earlier_components():
+    idlist = build_idlist([
+        build_file_item("ignored.exe"),
+        build_network_item("\\\\server\\share"),
+        build_file_item("x.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "\\\\server\\share\\x.exe"
+
+
+def test_idlist_other_root_guid_is_recorded_and_path_is_built():
+    idlist = build_idlist([
+        build_root_item(OTHER_ROOT_GUID),
+        build_volume_item("D:\\"),
+        build_file_item("Tools", is_dir=True),
+        build_file_item("a.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_root_guid == OTHER_ROOT_GUID
+    assert info.idlist_path == "D:\\Tools\\a.exe"
+
+
+def test_idlist_volume_guid_item_is_noted_and_skipped():
+    idlist = build_idlist([
+        build_volume_guid_item(OTHER_ROOT_GUID),  # 0x2E: GUID, not a drive string
+        build_file_item("WINDOW~1", long_name="Windows", is_dir=True),
+        build_file_item("CMD.EXE", long_name="cmd.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.notes == ["volume shell item without drive letter (type 0x2E)"]
+    assert info.idlist_path == "Windows\\cmd.exe"  # no garbage root, rest assembled
+
+
+@pytest.mark.parametrize(("drive", "expected"), [
+    ("C:", "C:\\x.exe"),
+    ("C:\\", "C:\\x.exe"),
+    ("d:", "d:\\x.exe"),
+])
+def test_idlist_volume_drive_letter_forms_are_accepted(drive, expected):
+    idlist = build_idlist([
+        build_volume_item(drive),
+        build_file_item("x.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.notes == []
+    assert info.idlist_path == expected
+
+
+def test_idlist_unknown_item_type_is_noted_and_walk_continues():
+    unknown = _shell_item(b"\x61\x00\x00\x00")
+    idlist = build_idlist([
+        build_volume_item("C:\\"),
+        unknown,
+        build_file_item("x.exe"),
+    ])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert any("unsupported shell item type 0x61" in note for note in info.notes)
+    assert info.idlist_path == "C:\\x.exe"
+
+
+def test_effective_target_priority():
+    info = LnkInfo(idlist_path="C:\\idlist.exe", relative_path="rel.exe")
+    assert effective_target(info) == "C:\\idlist.exe"
+
+    info.target_path = "C:\\target.exe"
+    assert effective_target(info) == "C:\\target.exe"
+
+    info.env_target = "%COMSPEC%"
+    assert effective_target(info) == "%COMSPEC%"
+
+
+def test_link_info_target_wins_over_idlist_target():
+    idlist = build_idlist([
+        build_volume_item("C:\\"),
+        build_file_item("from-idlist.exe"),
+    ])
+    data = build_lnk(target="C:\\from-linkinfo.exe", idlist=idlist)
+
+    info = parse_lnk(data)
+
+    assert info.target_path == "C:\\from-linkinfo.exe"
+    assert info.idlist_path == "C:\\from-idlist.exe"
+    assert effective_target(info) == "C:\\from-linkinfo.exe"
+
+
+def test_no_visible_target_is_not_flagged_when_idlist_path_is_set():
+    info = LnkInfo(idlist_path="C:\\Tools\\a.exe", arguments="/c calc")
+
+    assert lnk_suspicious_reasons(info) == []
+
+
+# --------------------------------------------------------------------------- #
+# Malformed LinkTargetIDList input
+# --------------------------------------------------------------------------- #
+def test_idlist_item_size_past_the_remaining_idlist_notes_and_stops():
+    idlist = build_volume_item("C:\\") + struct.pack("<H", 0x100) + b"\x00\x00"
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "C:\\"
+    assert any("past the end" in note for note in info.notes)
+
+
+def test_idlist_item_size_one_terminates_with_a_note():
+    idlist = struct.pack("<H", 1) + b"\x00\x00"
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == ""
+    assert any("invalid shell item size 1" in note for note in info.notes)
+
+
+def test_idlist_truncated_file_entry_keeps_the_partial_name():
+    truncated = _shell_item(
+        b"\x32\x00" + struct.pack("<IIH", 0, 0, 0) + b"ABC"
+    )
+    idlist = build_idlist([build_volume_item("C:\\"), truncated])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "C:\\ABC"
+    assert any("not NUL-terminated" in note for note in info.notes)
+
+
+def test_idlist_extension_block_long_name_offset_past_block_is_noted():
+    header = struct.pack("<BBIIH", 0x32, 0, 0, 0, 0x20)
+    block = struct.pack("<HHI", 8, 9, EXTENSION_BLOCK_SIGNATURE)
+    item = _shell_item(header + b"OLD.EXE\x00" + block)
+    idlist = build_idlist([build_volume_item("C:\\"), item])
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert info.idlist_path == "C:\\OLD.EXE"
+    assert any("past the extension block" in note for note in info.notes)
+
+
+def test_idlist_item_cap_is_enforced():
+    unknown = _shell_item(b"\x61")
+    idlist = build_idlist([unknown] * 1000)
+
+    info = parse_lnk(build_lnk(idlist=idlist))
+
+    assert any("shell item limit (64)" in note for note in info.notes)
+
+
+def test_idlist_size_past_the_buffer_keeps_the_partial_path():
+    items = build_volume_item("C:\\") + build_file_item("x.exe") + b"\x00\x00"
+    data = _header(HAS_LINK_TARGET_ID_LIST) + struct.pack("<H", len(items) + 100) + items
+
+    info = parse_lnk(data)
+
+    assert info.idlist_path == "C:\\x.exe"
+    assert any("truncated LinkTargetIDList" in note for note in info.notes)
+
+
+def test_idlist_huge_unterminated_name_is_capped_and_fast():
+    header = struct.pack("<BBIIH", 0x32, 0, 0, 0, 0x20)
+    item = _shell_item(header + b"A" * (60 * 1024))
+    idlist = build_idlist([build_volume_item("C:\\"), item])
+
+    started = time.perf_counter()
+    info = parse_lnk(build_lnk(idlist=idlist))
+    elapsed = time.perf_counter() - started
+
+    assert len(info.idlist_path) <= MAX_LNK_STRING_CHARS
+    assert info.idlist_path.startswith("C:\\AAAA")
+    assert info.notes
+    assert elapsed < 2.0
 
 
 def test_environment_variable_data_block_is_read_and_preferred():
