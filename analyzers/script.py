@@ -165,6 +165,11 @@ def _looks_like_text(text: str) -> bool:
     return text.count("\ufffd") / len(text) <= _MAX_REPLACEMENT_RATIO
 
 
+def _decode_full(data: bytes) -> str:
+    """Decodes a complete script buffer (BOM-aware), exactly as ``read_script_text`` does."""
+    return _decode_script_bytes(data)
+
+
 def read_script_text(file_path: str, max_bytes: int = MAX_SCRIPT_BYTES) -> str:
     """Reads a script as text (BOM-aware); returns ``""`` on read errors."""
     try:
@@ -172,7 +177,87 @@ def read_script_text(file_path: str, max_bytes: int = MAX_SCRIPT_BYTES) -> str:
     except OSError as exc:
         logger.warning("[script] could not read %s: %s", file_path, exc)
         return ""
-    return _decode_script_bytes(data)
+    return _decode_full(data)
+
+
+# --------------------------------------------------------------------------- #
+# Appended non-text data (S-13): clean script text followed by an opaque blob
+# --------------------------------------------------------------------------- #
+APPENDED_DATA_KIND = "appended_data"
+MIN_CLEAN_PREFIX_BYTES = 1024
+_PREFIX_BLOCK_BYTES = 512
+# Below the verdict's medium-authority floor: the appended blob explains the file layout,
+# it is never evidence of maliciousness on its own.
+_APPENDED_DATA_CONFIDENCE = 0.3
+# An embedded executable/archive in the appended tail means the file is a container, not a
+# script with junk: it must stay on the native route.
+_TAIL_MAGICS: tuple[bytes, ...] = (
+    b"\x7fELF",  # ELF
+    b"PK\x03\x04",  # ZIP (also docx/xlsx/jar)
+    b"7z\xbc\xaf\x27\x1c",  # 7-Zip
+    b"Rar!\x1a\x07",  # RAR
+    b"\x1f\x8b\x08",  # gzip
+)
+_PE_DOS_STUB = b"This program cannot be run in DOS mode"
+_PE_SIGNATURE = b"PE\x00\x00"
+_PE_LFANEW_OFFSET = 0x3C
+
+
+def _prefix_block_is_clean(block: bytes) -> bool:
+    """True for a decoded text block: no binary control bytes, few replacement chars."""
+    text = _decode_script_bytes(block)
+    if _is_binary_like(text):
+        return False
+    replacements = text.count("\ufffd")
+    if replacements and text.endswith("\ufffd"):
+        replacements -= 1  # a multibyte UTF-8 character split at the block edge
+    return not text or replacements / len(text) <= _MAX_REPLACEMENT_RATIO
+
+
+def _tail_has_embedded_signature(tail: bytes) -> bool:
+    """True when the tail carries a PE/ELF/archive signature (the file stays native)."""
+    if _PE_DOS_STUB in tail or any(magic in tail for magic in _TAIL_MAGICS):
+        return True
+    # A bare "MZ" appears by chance in large junk: require a real PE header behind it.
+    start = tail.find(b"MZ")
+    while start != -1:
+        if start + _PE_LFANEW_OFFSET + 4 <= len(tail):
+            lfanew = int.from_bytes(
+                tail[start + _PE_LFANEW_OFFSET:start + _PE_LFANEW_OFFSET + 4], "little"
+            )
+            header = start + lfanew
+            if header <= len(tail) - 4 and tail[header:header + len(_PE_SIGNATURE)] == _PE_SIGNATURE:
+                return True
+        start = tail.find(b"MZ", start + 1)
+    return False
+
+
+def split_clean_prefix(data: bytes) -> int | None:
+    """Byte length of a clean script prefix followed by non-text data, else ``None``.
+
+    Detection rejects a file whose 64 KB sniff window decodes as binary-like, but a real
+    dropper can be clean script text followed by an appended opaque blob (S-13). The prefix
+    is the run of consecutive clean ``_PREFIX_BLOCK_BYTES`` blocks from offset 0; a tail that
+    embeds an executable/archive is not an appended blob (the file stays on the native route).
+    """
+    try:
+        bounded = data[:MAX_SCRIPT_BYTES]
+        if len(bounded) <= MIN_CLEAN_PREFIX_BYTES:
+            return None
+        prefix = 0
+        for start in range(0, len(bounded), _PREFIX_BLOCK_BYTES):
+            block = bounded[start:start + _PREFIX_BLOCK_BYTES]
+            if not _prefix_block_is_clean(block):
+                break
+            prefix += len(block)
+        if prefix < MIN_CLEAN_PREFIX_BYTES or prefix >= len(bounded):
+            return None  # too short to trust, or nothing appended
+        if _tail_has_embedded_signature(bounded[prefix:]):
+            return None
+        return prefix
+    except Exception as exc:  # noqa: BLE001 - detection must never raise
+        logger.debug("[script] clean-prefix scan failed: %s", exc)
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -236,10 +321,19 @@ def detect_script_type(file_path: str, die_info: dict[str, Any] | None = None) -
     # content sniffing needs clean text. Scattered NULs (<1%) are tolerated and stripped.
     # A .lnk file only counts as LNK when the header magic also matched above.
     text = _decode_script_bytes(head)
+    extension = os.path.splitext(file_path)[1].lower()
     if _is_binary_like(text):
+        # S-13: clean script text with non-text data appended is still a script, but only
+        # when the extension says so (content sniffing never rescues a binary blob).
+        if extension in _EXTENSION_TYPES and extension != ".lnk":
+            try:
+                raw = _read_prefix(file_path, MAX_SCRIPT_BYTES)
+            except OSError:
+                return None
+            if split_clean_prefix(raw) is not None:
+                return _EXTENSION_TYPES[extension]
         return None
 
-    extension = os.path.splitext(file_path)[1].lower()
     if extension in _EXTENSION_TYPES:
         return _EXTENSION_TYPES[extension]
     if not _looks_like_text(text):
@@ -568,7 +662,28 @@ def analyze_script_file(file_path: str, script_type: str) -> list[Finding]:
     try:
         if script_type == "lnk":
             return _analyze_lnk_file(file_path)
-        return _analyze_text(strip_nuls(read_script_text(file_path)), script_type, file_path)
+        try:
+            raw = _read_prefix(file_path, MAX_SCRIPT_BYTES)
+        except OSError as exc:
+            logger.warning("[script] could not read %s: %s", file_path, exc)
+            return []
+        if _is_binary_like(_decode_script_bytes(raw[:SNIFF_BYTES])):
+            # S-13: a clean script prefix followed by non-text data is analyzed as a script;
+            # the appended blob itself is only reported, never analyzed or executed.
+            prefix = split_clean_prefix(raw)
+            if prefix is not None:
+                appended = len(raw) - prefix
+                logger.info(
+                    "[script] %s: clean script prefix of %d byte(s); %d byte(s) of appended "
+                    "non-text data ignored", file_path, prefix, appended,
+                )
+                findings = _analyze_text(strip_nuls(_decode_full(raw[:prefix])), script_type, file_path)
+                findings.append(
+                    _finding(APPENDED_DATA_KIND, f"{appended} bytes of non-text data after the script",
+                             _APPENDED_DATA_CONFIDENCE)
+                )
+                return findings
+        return _analyze_text(strip_nuls(_decode_full(raw)), script_type, file_path)
     except Exception as exc:  # noqa: BLE001 - standalone analysis must never crash the caller
         logger.warning("[script] analysis failed for %s: %s", file_path, exc)
         return []

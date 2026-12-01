@@ -205,6 +205,30 @@ def test_deobf_combo_plus_independent_yara_is_malicious():
 
 
 # --------------------------------------------------------------------------- #
+# Appended non-text data (S-13): explains the file layout, never evidence
+# --------------------------------------------------------------------------- #
+APPENDED_DATA = Finding(
+    source="script",
+    kind="appended_data",
+    value="204838 bytes of non-text data after the script",
+    confidence=0.3,
+)
+
+
+def test_appended_data_alone_is_not_evidence():
+    v = compute_verdict([], [APPENDED_DATA], {})
+    assert v["verdict"] == "unknown"
+    assert v["counts"]["signals"] == []
+    assert v["counts"]["medium_findings"] == 0
+
+
+def test_appended_data_never_counts_as_a_second_signal():
+    v = compute_verdict([], [COMBO, APPENDED_DATA], {})
+    assert v["verdict"] == "needs_review"
+    assert v["counts"]["signals"] == ["script"]
+
+
+# --------------------------------------------------------------------------- #
 # LNK deception signal
 # --------------------------------------------------------------------------- #
 LNK_DECEPTION = Finding(
