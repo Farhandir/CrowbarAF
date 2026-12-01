@@ -64,7 +64,7 @@ def test_markdown_has_tool_sections_and_ai_separate():
              "totals": {"functions_analyzed": 1}}
     rep = report.build(_state(findings=[{"source": "yara", "kind": "rule", "value": "T"}]), trace)
     md = report.render_markdown(rep)
-    for sec in ("## 1) YARA", "## 6) Ghidra", "AI commentary"):
+    for sec in ("### YARA", "## Functions", "AI commentary"):
         assert sec in md
     # heading-based groups (no emoji)
     assert "Unverified claims" in md
@@ -128,6 +128,16 @@ def test_no_unverified_marker_when_everything_is_verified():
     rep = report.build(_state(findings=[{"source": "floss", "kind": "url", "value": "http://x", "verified": True}]))
     assert rep["tools"]["floss"]["ioc_unverified"] == []
     assert "(Unverified)" not in report.render_markdown(rep)
+
+
+def test_prioritized_functions_keep_llm_summary_for_html():
+    rep = report.build(_state(functions=[
+        {"offset": "0x1", "name": "f", "priority": 5, "size": 1, "c_code": "int f(){}",
+         "llm_summary": "sends http://evil.example/x"},
+    ]))
+    fn = rep["tools"]["ghidra"]["prioritized"][0]
+    assert fn["llm_summary"] == "sends hxxp://evil[.]example/x"
+    assert "hxxp://evil[.]example/x" in report.render_html(rep)
 
 
 def test_render_html_is_a_real_escaped_report():

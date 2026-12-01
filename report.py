@@ -24,10 +24,20 @@ from llm_layer.c2_triage import (collect_c2_candidates, deterministic_review,
                                  sort_review)
 from llm_layer.types import Finding as LLMFinding
 from llm_layer.types import FunctionInfo as LLMFunctionInfo
+from llm_layer.verdict import token_has_ip_host
 
 FLOSS_CAP = 60
 IMPORT_CAP = 80
 FUNC_CAP = 40
+
+# Signal strength classes (see llm_layer.verdict): malicious needs two signal classes,
+# at least one strong.
+STRONG_SIGNALS = frozenset({"llm", "yara", "c2"})
+# Critical finding tier -> (signal name, strength) shown to the analyst.
+CRITICAL_TIERS = {"high": ("yara", "strong"), "c2_like": ("c2", "strong"),
+                  "url": ("url", "medium")}
+# Function ordering group by LLM status.
+FUNCTION_GROUPS = {"suspicious": 0, "fail-closed": 1, "unknown": 2}
 
 CLAIM_GROUPS = [
     ("verified_claim", "Verified claims (function-local evidence)"),
@@ -88,7 +98,11 @@ def _c2_review(v4: dict, findings: list[dict], functions: list[dict]) -> dict:
     entries = sort_review([dict(c) for c in review.get("candidates") or []
                            if isinstance(c, dict)])
     for entry in entries:
-        entry["token"] = defang_text(str(entry.get("token") or ""))
+        # Weight must be computed on the raw token: defanged text is not parseable.
+        raw_token = str(entry.get("token") or "")
+        entry["weight"] = ("strong (IP)" if token_has_ip_host(raw_token)
+                           else "medium (domain URL)")
+        entry["token"] = defang_text(raw_token)
         entry["context"] = defang_text(str(entry.get("context") or ""))
         entry["reason"] = defang_text(str(entry.get("reason") or ""))
     return {
@@ -99,6 +113,108 @@ def _c2_review(v4: dict, findings: list[dict], functions: list[dict]) -> dict:
         "error": defang_text(str(review.get("error") or "")),
     }
 
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _analyst_summary(v4: dict, state_v: str | None, c2_review: dict) -> dict:
+    """Deterministic "why this verdict / what to check first" block for the analyst."""
+    counts = v4.get("counts") or {}
+    cov = v4.get("coverage") or {}
+    url_like = _as_int(counts.get("url_like"))
+    signals = [{"name": str(s), "strength": "strong" if str(s).lower() in STRONG_SIGNALS
+                else "medium"} for s in (counts.get("signals") or [])]
+    why = [defang_text(str(x)) for x in
+           (v4.get("reasons") or v4.get("unknown_reasons") or [])]
+
+    review_first: list[str] = []
+    if v4:
+        if counts.get("url_dependent"):
+            review_first.append(
+                f"Verdict is URL-dependent: check the {url_like} domain URL(s) in the C2/URL "
+                "table first; if any is a C2 endpoint, treat the sample as malicious.")
+        elif url_like > 0:
+            review_first.append(f"{url_like} domain URL(s) counted as medium evidence; "
+                                "see the C2/URL table.")
+        plausible = sum(1 for c in (c2_review.get("candidates") or [])
+                        if isinstance(c, dict) and c.get("label") == "plausible_c2")
+        if plausible:
+            review_first.append(f"{plausible} C2 candidate(s) labelled plausible_c2 by the "
+                                "advisory triage (advisory only).")
+        fail_closed = _as_int(counts.get("fail_closed"))
+        if fail_closed > 0:
+            review_first.append(f"{fail_closed} function(s) forced to unknown (fail-closed over "
+                                "a benign LLM verdict).")
+        unverified = _as_int(counts.get("unverified_critical"))
+        if unverified > 0:
+            review_first.append(f"{unverified} critical string(s) not found in the file bytes "
+                                "(not evidence).")
+        try:
+            ratio = float(cov.get("ratio"))
+            min_required = float(cov.get("min_required"))
+        except (TypeError, ValueError):
+            ratio = min_required = None
+        if ratio is not None and min_required is not None and ratio < min_required:
+            not_analyzed = cov.get("skipped")
+            if not_analyzed is None:
+                not_analyzed = _as_int(cov.get("total")) - _as_int(cov.get("analyzed"))
+            review_first.append(f"Coverage {ratio:.0%} is below {min_required:.0%}: "
+                                f"{_as_int(not_analyzed)} function(s) not analyzed.")
+        review_first += [defang_text(str(x)) for x in (v4.get("next_actions") or [])]
+
+    return {"verdict": state_v, "signals": signals, "why": why,
+            "review_first": review_first}
+
+
+def _evidence_row(signal: str, strength: str, finding: dict) -> dict:
+    return {
+        "signal": signal,
+        "strength": strength,
+        "source": str(finding.get("source") or ""),
+        "kind": str(finding.get("kind") or ""),
+        "value": defang_text(str(finding.get("value") or ""))[:160],
+        "address": str(finding.get("address") or ""),
+    }
+
+
+def _verdict_evidence(v4: dict) -> list[dict]:
+    """Rows behind the verdict: critical/medium/unverified findings plus the LLM signal."""
+    rows: list[dict] = []
+    for finding in v4.get("critical_findings") or []:
+        signal, strength = CRITICAL_TIERS.get(str(finding.get("tier") or ""),
+                                              ("c2", "strong"))
+        rows.append(_evidence_row(signal, strength, finding))
+    for finding in v4.get("medium_findings") or []:
+        rows.append(_evidence_row(str(finding.get("source") or "").lower(), "medium", finding))
+    for finding in v4.get("unverified_findings") or []:
+        rows.append(_evidence_row("unverified", "not evidence", finding))
+    suspicious = _as_int((v4.get("counts") or {}).get("suspicious_functions"))
+    if suspicious > 0:
+        rows.append({"signal": "llm", "strength": "strong", "source": "llm",
+                     "kind": "suspicious functions",
+                     "value": f"{suspicious} suspicious function(s)", "address": ""})
+    return rows
+
+
+def _llm_status(offset, trace_by_offset: dict, has_trace: bool) -> str:
+    if not has_trace:
+        return "-"
+    record = trace_by_offset.get(str(offset or ""))
+    if record is None or str(record.get("status") or "") != "analyzed":
+        return "not analyzed"
+    if record.get("fail_closed"):
+        return "fail-closed"
+    suspicious = record.get("suspicious")
+    if suspicious is True:
+        return "suspicious"
+    if suspicious is False:
+        return "benign"
+    return "unknown"
 
 
 def build(state: dict, trace: dict | None = None) -> dict:
@@ -123,7 +239,28 @@ def build(state: dict, trace: dict | None = None) -> dict:
     ghidra_funcs = [f for f in functions if (f.get("c_code") or "").strip()]
     edges = sum(len(f.get("callees", []) or []) for f in functions)
     warnings = sum(len(f.get("decompile_warnings", []) or []) for f in functions)
-    prioritized = sorted(functions, key=lambda x: (-(x.get("priority") or 0), x.get("offset") or ""))
+
+    trace_by_offset: dict[str, dict] = {}
+    if trace is not None:
+        for record in trace.get("functions") or []:
+            if isinstance(record, dict) and record.get("offset") is not None:
+                trace_by_offset.setdefault(str(record.get("offset")), record)
+    has_trace = trace is not None
+
+    # Base order: priority desc, then offset. Group by LLM status (stable inside each group).
+    prioritized = []
+    for f in sorted(functions, key=lambda x: (-(x.get("priority") or 0),
+                                              x.get("offset") or "")):
+        prioritized.append({
+            "offset": f.get("offset"), "name": f.get("name"),
+            "priority": f.get("priority", 0), "size": f.get("size", 0),
+            "interesting": _interesting(f),
+            "capa_hits": f.get("capa_hits", []), "callees": f.get("callees", []),
+            "llm_summary": defang_text(str(f.get("llm_summary") or ""))[:220],
+            "llm_status": _llm_status(f.get("offset"), trace_by_offset, has_trace),
+        })
+    prioritized = sorted(prioritized,
+                         key=lambda x: FUNCTION_GROUPS.get(x["llm_status"], 3))
 
     deterministic = bool(yara or caps.get("matched_rules") or combos or imports or entropy)
     if deterministic:
@@ -135,6 +272,7 @@ def build(state: dict, trace: dict | None = None) -> dict:
                                   "'unknown' and requires manual review.")
 
     v4 = state.get("verdict") or {}
+    c2_review = _c2_review(v4, findings, functions)
     state_v = None
     if v4:
         state_v = v4.get("verdict", "unknown")
@@ -166,10 +304,12 @@ def build(state: dict, trace: dict | None = None) -> dict:
             "state": state_v,
             "has_deterministic_evidence": deterministic,
             "coverage": (v4.get("coverage") or {}),
-            "c2_review": _c2_review(v4, findings, functions),
+            "c2_review": c2_review,
             "unknown_reasons": [defang_text(x) for x in (v4.get("unknown_reasons") or [])],
             "next_actions": [defang_text(x) for x in (v4.get("next_actions") or [])],
         },
+        "analyst_summary": _analyst_summary(v4, state_v, c2_review),
+        "verdict_evidence": _verdict_evidence(v4),
         "tools": {
             "die": {"file_type": sample.get("file_type", "unknown"), "arch": sample.get("arch", "unknown"),
                     "packer": sample.get("packer", "unknown")},
@@ -193,12 +333,7 @@ def build(state: dict, trace: dict | None = None) -> dict:
             "ghidra": {
                 "function_count": len(functions), "decompiled": len(ghidra_funcs),
                 "call_edges": edges, "decompile_warnings": warnings,
-                "prioritized": [
-                    {"offset": f.get("offset"), "name": f.get("name"), "priority": f.get("priority", 0),
-                     "size": f.get("size", 0), "interesting": _interesting(f),
-                     "capa_hits": f.get("capa_hits", []), "callees": f.get("callees", [])}
-                    for f in prioritized[:FUNC_CAP]
-                ],
+                "prioritized": prioritized[:FUNC_CAP],
             },
         },
         "counts": {
@@ -239,88 +374,74 @@ def _md_cell(value) -> str:
 
 def render_markdown(rep: dict) -> str:
     ident, v, t = rep["identity"], rep["verdict"], rep["tools"]
+    analyst = rep.get("analyst_summary") or {}
     L = [
         "# CrowbarAF — Tool Report", "", f"_{rep['generated_at']}_", "",
         "## Identity",
         f"- **SHA-256:** `{ident['sha256']}`",
         f"- **DIE:** {ident['file_type']} / {ident['arch']}  |  **Packer:** {ident['packer']}  |  **Route:** {ident['route']}",
         "",
-        "## Verdict",
-        f"- **Level:** `{v['level']}` — {v['note']}",
+        "## Analyst summary",
     ]
-    if v.get("state"):
-        L.append(f"- **State:** `{v['state']}`")
+    if analyst.get("verdict") or v.get("state"):
+        L.append(f"- **State:** `{analyst.get('verdict') or v['state']}`")
+    L.append(f"- **Level:** `{v['level']}` — {v['note']}")
+    signals = analyst.get("signals") or []
+    L.append("- **Signals:** " + (", ".join(f"{s.get('name')} ({s.get('strength')})"
+                                            for s in signals) if signals else "(none)"))
     if v.get("coverage"):
         cov = v["coverage"]
         ratio = float(cov.get("ratio", 0.0) or 0.0)
-        L.append(f"- **Coverage:** {cov.get('analyzed', 0)}/{cov.get('total', 0)} "
-                 f"({ratio:.0%})")
+        line = (f"- **Coverage:** {cov.get('analyzed', 0)}/{cov.get('total', 0)} "
+                f"({ratio:.0%})")
+        if cov.get("min_required") is not None:
+            line += f" — minimum required {float(cov['min_required']):.0%}"
+        L.append(line)
     if v.get("unknown_reasons"):
         L.append("- **Unknown because:** " + "; ".join(v["unknown_reasons"]))
-    if v.get("next_actions"):
-        L.append("- **Next:** " + "; ".join(v["next_actions"]))
-    L += ["", "## 1) YARA"]
-    L += [f"- `{y['rule']}`" + (f" @ {y['address']}" if y.get("address") else "") for y in t["yara"]] or ["- (no matches)"]
 
-    L += ["", "## 2) capa (capabilities)"]
-    capa = t["capa"]
-    if capa["matched_rules"] or capa["mitre_attack"] or capa["malware_behavior"]:
-        for r in capa["matched_rules"]:
-            L.append(f"- rule: `{r}`")
-        for a in capa["mitre_attack"]:
-            L.append(f"- ATT&CK: {a}")
-        for m in capa["malware_behavior"]:
-            L.append(f"- MBC: {m}")
+    if analyst.get("why"):
+        L += ["", "### Why"] + [f"- {x}" for x in analyst["why"]]
+    if analyst.get("review_first"):
+        L += ["", "### Review first"] + [f"- {x}" for x in analyst["review_first"]]
+
+    rows = rep.get("verdict_evidence") or []
+    L += ["", "## Evidence behind the verdict"]
+    if rows:
+        L += ["", "| signal | strength | source | kind | value | address |",
+              "|---|---|---|---|---|---|"]
+        for r in rows:
+            cells = [_md_cell(r.get(k)) for k in
+                     ("signal", "strength", "source", "kind", "value", "address")]
+            L.append("| " + " | ".join(cells) + " |")
     else:
-        L.append("- (no capabilities found)")
-
-    L += ["", f"## 3) FLOSS (strings/IoC) — total {t['floss']['string_count']}"]
-    if t["floss"]["ioc_findings"]:
-        unverified = set(t["floss"].get("ioc_unverified") or [])
-        L += [f"- **IoC:** {x}" + (" **(Unverified)** — not found in the file bytes; may be a tool "
-                                    "error or fabricated, cannot support a malicious verdict"
-                                    if x in unverified else "")
-              for x in t["floss"]["ioc_findings"]]
-    L += [f"- `{s[:90]}`" for s in t["floss"]["strings"][:20]] or ["- (no strings)"]
-
-    L += ["", f"## 4) Import analysis — {t['imports']['import_count']} imports"]
-    if t["imports"]["combos"]:
-        L += [f"- **combination:** {c}" for c in t["imports"]["combos"]]
-    if t["imports"].get("imphash"):
-        L.append(f"- **imphash:** `{t['imports']['imphash']}`")
-    if t["imports"].get("tlsh"):
-        L.append(f"- **TLSH:** `{t['imports']['tlsh']}`")
-    L += [f"- `{i}`" for i in t["imports"]["list"][:20]] or ["- (no imports)"]
-
-    if t["entropy"]:
-        L += ["", "## 5) Entropy / section"]
-        L += [f"- {e['value']} ({e['kind']})" for e in t["entropy"]]
-
-    if t.get("pe_metadata"):
-        L += ["", "## 5b) PE metadata (signature presence is NOT verified)"]
-        L += [f"- {m['kind']}: {m['value']}" for m in t["pe_metadata"]]
-
-    g = t["ghidra"]
-    L += ["", "## 6) Ghidra function inventory",
-          f"- Functions: {g['function_count']} (decompiled: {g['decompiled']})  |  call edges: {g['call_edges']}  |  decompile warnings: {g['decompile_warnings']}",
-          "", "| offset | name | pri | size | interesting |", "|---|---|---|---|---|"]
-    for f in g["prioritized"][:25]:
-        L.append(f"| `{f['offset']}` | {f['name']} | {f['priority']} | {f['size']} | {'yes' if f['interesting'] else '—'} |")
-    if not g["prioritized"]:
-        L.append("| - | (no functions) | | | |")
+        L.append("- (no evidence rows)")
 
     c2_review = v.get("c2_review") or {}
     c2_candidates = c2_review.get("candidates") or []
     if c2_candidates:
-        L += ["", "## C2 candidates (manual review)",
+        L += ["", "## C2 / URL candidates (manual review)",
               "LLM labels are advisory; they do not change the verdict.", "",
-              "| label | token | verified | functions | reason |",
-              "|---|---|---|---|---|"]
+              "| label | token | weight | verified | functions | reason |",
+              "|---|---|---|---|---|---|"]
         for c in c2_candidates:
             funcs = ", ".join(_md_cell(x) for x in (c.get("functions") or [])) or "—"
             L.append(f"| {_md_cell(c.get('label') or 'unclear')} | `{_md_cell(c.get('token'))}` | "
+                     f"{_md_cell(c.get('weight'))} | "
                      f"{'yes' if c.get('verified') else 'no'} | {funcs} | "
                      f"{_md_cell(c.get('reason'))} |")
+
+    g = t["ghidra"]
+    L += ["", "## Functions",
+          f"- Functions: {g['function_count']} (decompiled: {g['decompiled']})  |  call edges: {g['call_edges']}  |  decompile warnings: {g['decompile_warnings']}",
+          "", "| offset | name | pri | size | interesting | LLM status | LLM summary |",
+          "|---|---|---|---|---|---|---|"]
+    for f in g["prioritized"][:25]:
+        L.append(f"| `{f['offset']}` | {_md_cell(f['name'])} | {f['priority']} | {f['size']} | "
+                 f"{'yes' if f['interesting'] else '—'} | {_md_cell(f.get('llm_status'))} | "
+                 f"{_md_cell(f.get('llm_summary'))} |")
+    if not g["prioritized"]:
+        L.append("| - | (no functions) | | | | | |")
 
     if rep["ai"]:
         L += ["", "## AI commentary (not authoritative — read with caution)"]
@@ -334,6 +455,47 @@ def render_markdown(rep: dict) -> str:
                 L.append(f"- `{c.get('offset')}` {str(c.get('text',''))[:120]}")
         if not claims:
             L.append("- (no claims)")
+
+    L += ["", "## Tool output", "", "### YARA"]
+    L += [f"- `{y['rule']}`" + (f" @ {y['address']}" if y.get("address") else "") for y in t["yara"]] or ["- (no matches)"]
+
+    L += ["", "### capa (capabilities)"]
+    capa = t["capa"]
+    if capa["matched_rules"] or capa["mitre_attack"] or capa["malware_behavior"]:
+        for r in capa["matched_rules"]:
+            L.append(f"- rule: `{r}`")
+        for a in capa["mitre_attack"]:
+            L.append(f"- ATT&CK: {a}")
+        for m in capa["malware_behavior"]:
+            L.append(f"- MBC: {m}")
+    else:
+        L.append("- (no capabilities found)")
+
+    L += ["", f"### FLOSS (strings/IoC) — total {t['floss']['string_count']}"]
+    if t["floss"]["ioc_findings"]:
+        unverified = set(t["floss"].get("ioc_unverified") or [])
+        L += [f"- **IoC:** {x}" + (" **(Unverified)** — not found in the file bytes; may be a tool "
+                                    "error or fabricated, cannot support a malicious verdict"
+                                    if x in unverified else "")
+              for x in t["floss"]["ioc_findings"]]
+    L += [f"- `{s[:90]}`" for s in t["floss"]["strings"][:20]] or ["- (no strings)"]
+
+    L += ["", f"### Import analysis — {t['imports']['import_count']} imports"]
+    if t["imports"]["combos"]:
+        L += [f"- **combination:** {c}" for c in t["imports"]["combos"]]
+    if t["imports"].get("imphash"):
+        L.append(f"- **imphash:** `{t['imports']['imphash']}`")
+    if t["imports"].get("tlsh"):
+        L.append(f"- **TLSH:** `{t['imports']['tlsh']}`")
+    L += [f"- `{i}`" for i in t["imports"]["list"][:20]] or ["- (no imports)"]
+
+    if t["entropy"]:
+        L += ["", "### Entropy / section"]
+        L += [f"- {e['value']} ({e['kind']})" for e in t["entropy"]]
+
+    if t.get("pe_metadata"):
+        L += ["", "### PE metadata (signature presence is NOT verified)"]
+        L += [f"- {m['kind']}: {m['value']}" for m in t["pe_metadata"]]
 
     L += ["", "## Limitations"] + [f"- {x}" for x in rep["limitations"]]
     return "\n".join(L)
@@ -354,6 +516,7 @@ def render_html(rep: dict) -> str:
     ident = rep["identity"]
     v = rep["verdict"]
     t = rep["tools"]
+    analyst = rep.get("analyst_summary") or {}
     level = str(v.get("level") or "unknown")
     color = {"high": "#b42318", "medium": "#b54708", "unknown": "#667085"}.get(level, "#667085")
     parts: list[str] = []
@@ -367,25 +530,99 @@ def render_html(rep: dict) -> str:
         parts.append(f'<div><span class="label">{_esc(label)}</span><code>{_esc(ident.get(key, ""))}</code></div>')
     parts.append("</div></section>")
 
-    state = v.get("state") or ""
-    parts.append('<section class="card"><h2>Verdict</h2>')
+    state = analyst.get("verdict") or v.get("state") or ""
+    parts.append('<section class="card"><h2>Analyst summary</h2>')
     parts.append(f'<p><span class="badge" style="background:{color}">{_esc(level)}</span> '
                  + (f'<code>{_esc(state)}</code>' if state else "") + '</p>')
     if v.get("note"):
         parts.append(f'<p>{_esc(v["note"])}</p>')
+    signals = analyst.get("signals") or []
+    parts.append('<p class="muted">Signals: '
+                 + _esc(", ".join(f"{s.get('name')} ({s.get('strength')})"
+                                  for s in signals) or "(none)") + '</p>')
     cov = v.get("coverage") or {}
     if cov:
         ratio = float(cov.get("ratio", 0) or 0)
-        parts.append(f'<p class="muted">Coverage: {_esc(cov.get("analyzed", 0))}/{_esc(cov.get("total", 0))} '
-                     f'({ratio:.0%}); decompiled: {_esc(cov.get("decompiled", "?"))}; '
-                     f'skipped: {_esc(cov.get("skipped", "?"))}</p>')
+        line = (f'Coverage: {_esc(cov.get("analyzed", 0))}/{_esc(cov.get("total", 0))} '
+                f'({ratio:.0%}); decompiled: {_esc(cov.get("decompiled", "?"))}; '
+                f'skipped: {_esc(cov.get("skipped", "?"))}')
+        if cov.get("min_required") is not None:
+            line += f'; minimum required: {float(cov["min_required"]):.0%}'
+        parts.append(f'<p class="muted">{line}</p>')
     if v.get("unknown_reasons"):
         parts.append('<h3>Unknown reasons</h3><ul>' + "".join(f"<li>{_esc(x)}</li>" for x in v["unknown_reasons"]) + "</ul>")
-    if v.get("next_actions"):
-        parts.append('<h3>Next actions</h3><ul>' + "".join(f"<li>{_esc(x)}</li>" for x in v["next_actions"]) + "</ul>")
+    if analyst.get("why"):
+        parts.append('<h3>Why</h3><ul>' + "".join(f"<li>{_esc(x)}</li>" for x in analyst["why"]) + "</ul>")
+    if analyst.get("review_first"):
+        parts.append('<h3>Review first</h3><ul>'
+                     + "".join(f"<li>{_esc(x)}</li>" for x in analyst["review_first"]) + "</ul>")
     parts.append("</section>")
 
-    parts.append('<section class="card"><h2>Deterministic evidence</h2>')
+    parts.append('<section class="card"><h2>Evidence behind the verdict</h2>')
+    evidence_rows = []
+    for r in rep.get("verdict_evidence") or []:
+        evidence_rows.append([
+            _esc(r.get("signal")), _esc(r.get("strength")), _esc(r.get("source")),
+            _esc(r.get("kind")), _esc(r.get("value")), f"<code>{_esc(r.get('address'))}</code>",
+        ])
+    parts.append(_table(["Signal", "Strength", "Source", "Kind", "Value", "Address"],
+                        evidence_rows) if evidence_rows
+                 else '<p class="empty">No evidence rows.</p>')
+    parts.append("</section>")
+
+    c2_review = v.get("c2_review") or {}
+    c2_rows = []
+    for c in c2_review.get("candidates") or []:
+        funcs = ", ".join(str(x) for x in (c.get("functions") or []))
+        c2_rows.append([
+            _esc(c.get("label") or "unclear"),
+            f"<code>{_esc(c.get('token'))}</code>",
+            _esc(c.get("weight") or "—"),
+            "yes" if c.get("verified") else "no",
+            _esc(funcs or "—"),
+            _esc(str(c.get("reason") or "")[:200]),
+        ])
+    if c2_rows:
+        parts.append('<section class="card"><h2>C2 / URL candidates (manual review)</h2>'
+                     '<p class="muted">LLM labels are advisory; they do not change the verdict.</p>')
+        parts.append(_table(["Label", "Token", "Weight", "Verified", "Functions", "Reason"], c2_rows))
+        parts.append("</section>")
+
+    g = t.get("ghidra") or {}
+    parts.append('<section class="card"><h2>Functions</h2>')
+    parts.append(f'<p class="muted">Functions: {_esc(g.get("function_count", 0))}; '
+                 f'decompiled: {_esc(g.get("decompiled", 0))}; '
+                 f'call edges: {_esc(g.get("call_edges", 0))}; '
+                 f'warnings: {_esc(g.get("decompile_warnings", 0))}</p>')
+    rows = []
+    for fn in (g.get("prioritized") or [])[:100]:
+        rows.append([f"<code>{_esc(fn.get('offset', ''))}</code>", _esc(fn.get("name", "")),
+                     _esc(fn.get("priority", 0)), _esc(fn.get("size", 0)),
+                     "yes" if fn.get("interesting") else "-",
+                     _esc(fn.get("llm_status") or "-"),
+                     _esc(str(fn.get("llm_summary") or "")[:220])])
+    parts.append(_table(["Offset", "Name", "Priority", "Size", "Interesting", "LLM status",
+                         "LLM summary"], rows)
+                 if rows else '<p class="empty">No functions.</p>')
+    parts.append("</section>")
+
+    ai = rep.get("ai")
+    if ai:
+        parts.append('<section class="card"><h2>AI commentary</h2><p class="warn">Model output is not authoritative; verify against evidence.</p>')
+        claims = ai.get("claims") or []
+        for status, title in CLAIM_GROUPS:
+            bucket = [c for c in claims if c.get("status") == status]
+            if not bucket:
+                continue
+            parts.append(f"<h3>{_esc(title)} ({len(bucket)})</h3><ul>")
+            for c in bucket[:50]:
+                parts.append(f"<li><code>{_esc(c.get('offset', ''))}</code> {_esc(str(c.get('text', ''))[:240])}</li>")
+            parts.append("</ul>")
+        if not claims:
+            parts.append('<p class="empty">No claims.</p>')
+        parts.append("</section>")
+
+    parts.append('<section class="card"><h2>Tool output</h2>')
     yara = t.get("yara") or []
     parts.append(f'<h3>YARA ({len(yara)})</h3>')
     parts.append(_table(["Rule", "Address"], [[_esc(y.get("rule", "")), f"<code>{_esc(y.get('address', ''))}</code>"] for y in yara]) if yara else '<p class="empty">No YARA matches.</p>')
@@ -407,10 +644,9 @@ def render_html(rep: dict) -> str:
     strings = floss.get("strings") or []
     if strings:
         parts.append('<details><summary>String sample</summary><pre>' + _esc("\n".join(str(x) for x in strings[:50])) + '</pre></details>')
-    parts.append("</section>")
 
     imports = t.get("imports") or {}
-    parts.append('<section class="card"><h2>Imports and grouping</h2>')
+    parts.append('<h3>Imports and grouping</h3>')
     meta = []
     if imports.get("imphash"):
         meta.append(f'<div><span class="label">imphash</span><code>{_esc(imports["imphash"])}</code></div>')
@@ -419,60 +655,22 @@ def render_html(rep: dict) -> str:
     if meta:
         parts.append('<div class="grid">' + "".join(meta) + "</div>")
     if imports.get("combos"):
-        parts.append('<h3>Import combinations</h3><ul>' + "".join(f"<li>{_esc(x)}</li>" for x in imports["combos"]) + "</ul>")
+        parts.append('<ul>' + "".join(f"<li>{_esc(x)}</li>" for x in imports["combos"]) + "</ul>")
     parts.append(f'<p class="muted">Imports: {_esc(imports.get("import_count", 0))}</p>')
     if imports.get("list"):
         parts.append('<details><summary>Import list</summary><pre>' + _esc("\n".join(str(x) for x in imports["list"][:80])) + '</pre></details>')
+
+    entropy = t.get("entropy") or []
+    if entropy:
+        parts.append('<h3>Entropy / section</h3><ul>'
+                     + "".join(f"<li>{_esc(e.get('value'))} ({_esc(e.get('kind'))})</li>"
+                               for e in entropy) + "</ul>")
+    pe_metadata = t.get("pe_metadata") or []
+    if pe_metadata:
+        parts.append('<h3>PE metadata (signature presence is NOT verified)</h3><ul>'
+                     + "".join(f"<li>{_esc(m.get('kind'))}: {_esc(m.get('value'))}</li>"
+                               for m in pe_metadata) + "</ul>")
     parts.append("</section>")
-
-    g = t.get("ghidra") or {}
-    parts.append('<section class="card"><h2>Ghidra functions</h2>')
-    parts.append(f'<p class="muted">Functions: {_esc(g.get("function_count", 0))}; '
-                 f'decompiled: {_esc(g.get("decompiled", 0))}; '
-                 f'call edges: {_esc(g.get("call_edges", 0))}; '
-                 f'warnings: {_esc(g.get("decompile_warnings", 0))}</p>')
-    rows = []
-    for fn in (g.get("prioritized") or [])[:100]:
-        summary = fn.get("llm_summary") or ""
-        rows.append([f"<code>{_esc(fn.get('offset', ''))}</code>", _esc(fn.get("name", "")),
-                     _esc(fn.get("priority", 0)), _esc(fn.get("size", 0)),
-                     "yes" if fn.get("interesting") else "-", _esc(summary[:220])])
-    parts.append(_table(["Offset", "Name", "Priority", "Size", "Interesting", "LLM summary"], rows)
-                 if rows else '<p class="empty">No functions.</p>')
-    parts.append("</section>")
-
-    c2_review = v.get("c2_review") or {}
-    c2_rows = []
-    for c in c2_review.get("candidates") or []:
-        funcs = ", ".join(str(x) for x in (c.get("functions") or []))
-        c2_rows.append([
-            _esc(c.get("label") or "unclear"),
-            f"<code>{_esc(c.get('token'))}</code>",
-            "yes" if c.get("verified") else "no",
-            _esc(funcs or "—"),
-            _esc(str(c.get("reason") or "")[:200]),
-        ])
-    if c2_rows:
-        parts.append('<section class="card"><h2>C2 candidates (manual review)</h2>'
-                     '<p class="muted">LLM labels are advisory; they do not change the verdict.</p>')
-        parts.append(_table(["Label", "Token", "Verified", "Functions", "Reason"], c2_rows))
-        parts.append("</section>")
-
-    ai = rep.get("ai")
-    if ai:
-        parts.append('<section class="card"><h2>AI commentary</h2><p class="warn">Model output is not authoritative; verify against evidence.</p>')
-        claims = ai.get("claims") or []
-        for status, title in CLAIM_GROUPS:
-            bucket = [c for c in claims if c.get("status") == status]
-            if not bucket:
-                continue
-            parts.append(f"<h3>{_esc(title)} ({len(bucket)})</h3><ul>")
-            for c in bucket[:50]:
-                parts.append(f"<li><code>{_esc(c.get('offset', ''))}</code> {_esc(str(c.get('text', ''))[:240])}</li>")
-            parts.append("</ul>")
-        if not claims:
-            parts.append('<p class="empty">No claims.</p>')
-        parts.append("</section>")
 
     parts.append('<section class="card"><h2>Limitations</h2><ul>')
     for x in rep.get("limitations") or []:

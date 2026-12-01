@@ -556,8 +556,13 @@ signal classes** and at least one strong class:
 | `yara` + `c2` / `llm` / `capa` / `import_combo` | `malicious` |
 | `llm` + `c2` / `capa` / `import_combo` | `malicious` |
 | `c2` + `capa` / `import_combo` | `malicious` |
+| `llm` / `yara` + `url` | `malicious` |
+| `url` + `capa` / `import_combo` | `needs_review` (URL-dependent) |
 | only `yara`, only `llm`, or only `c2` | `needs_review` |
-| only medium (`capa` + `import_combo`) | `needs_review` |
+| only medium (`capa` + `import_combo`, or `url`) | `needs_review` |
+
+`c2` is an IP token (raw or URL host) or a high-confidence IoC; a finding whose only tokens are
+domain-name URLs is the medium `url` class (still critical: must-include, fail-closed).
 
 `CROWBAR_TWO_SIGNAL_MALICIOUS=0` (or `compute_verdict(require_two_signals=False)`)
 restores the old single-signal A behaviour for comparisons.

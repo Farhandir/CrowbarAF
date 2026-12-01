@@ -110,15 +110,18 @@ Kaynak: `llm_layer/verdict.py`. Karar durumları: `malicious` / `needs_review` /
 | Kaynak | Otorite | Karar katkısı |
 |---|---|---|
 | YARA | yüksek | sinyal `yara` |
-| FLOSS C2-benzeri URL/IP | düşük (kritik) | sinyal `c2` |
+| FLOSS C2-benzeri IP (ham ya da URL host'u) | düşük (kritik) | sinyal `c2` (güçlü) |
+| FLOSS C2-benzeri yalnız domain'li URL | düşük (kritik) | sinyal `url` (orta; tek başına ya da başka orta sinyalle `needs_review`) |
 | capa / import combo / yüksek güvenli IoC | orta | sinyal `capa` / `import_combo` / `ioc` (en fazla `needs_review`) |
 | LLM şüpheli fonksiyon | — | sinyal `llm` |
 | imphash, TLSH, entropy, pe_metadata | — | karar kanıtı değil (gruplama/bağlam) |
 
 **Policy C:** `malicious` için **en az iki bağımsız sinyal sınıfı** ve en az biri güçlü (`llm`/`yara`/`c2`) gerekir.
-Tek güçlü sinyal (yalnızca YARA, yalnızca LLM, yalnızca C2) → `needs_review`. Kapatma:
+Tek güçlü sinyal (yalnızca YARA, yalnızca LLM, yalnızca C2) → `needs_review`. Domain'li URL (`url`) güçlü değildir:
+doküman/proje URL'leri zararsız dosyalarda yaygın. `url` + `capa` → `needs_review`; gerekçede "URL-dependent"
+satırı ve `counts.url_dependent` analiste önce URL tablosuna bakmasını söyler. `url` + `llm` → `malicious`. Kapatma:
 `CROWBAR_TWO_SIGNAL_MALICIOUS=0` (veya `compute_verdict(require_two_signals=False)`).
-`is_critical_finding` (must-include/fail-closed): YARA + yüksek IoC + C2; trivial capa (`contain loop`) filtrelenir.
+`is_critical_finding` (must-include/fail-closed): YARA + yüksek IoC + C2-benzeri IP/URL (domain'li URL dahil); trivial capa (`contain loop`) filtrelenir.
 Fail-closed: LLM "benign" derse ve ilgili kritik bulgu varsa fonksiyon `unknown` olur.
 
 ## 2d. Bulgu bütünlüğü: `finding_id` + `verified` — **done**
