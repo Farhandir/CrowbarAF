@@ -569,6 +569,59 @@ def _lnk_powershell_args() -> str:
     return f"-nop -w hidden -enc {encoded}"
 
 
+def _idlist_item(data: bytes) -> bytes:
+    """Wraps shell item data in its u16 ItemIDSize."""
+    return struct.pack("<H", 2 + len(data)) + data
+
+
+def _idlist_volume_item(drive: str) -> bytes:
+    """Builds a 0x2F volume shell item."""
+    return _idlist_item(b"\x2f" + drive.encode("cp1252") + b"\x00")
+
+
+def _idlist_file_item(name: str) -> bytes:
+    """Builds a 0x32 file entry shell item with an ANSI primary name."""
+    header = struct.pack("<BBIIH", 0x32, 0, 0, 0, 0x20)
+    primary = name.encode("cp1252") + b"\x00"
+    if len(primary) % 2:
+        primary += b"\x00"
+    return _idlist_item(header + primary)
+
+
+def _build_idlist_only_lnk(target: str, args: str) -> bytes:
+    """Assembles a LNK whose target is only present in the LinkTargetIDList."""
+    drive, *components = target.split("\\")
+    items = _idlist_volume_item(drive + "\\")
+    items += b"".join(_idlist_file_item(component) for component in components)
+    items += b"\x00\x00"  # IDList terminator
+    flags = 0x1 | 0x20 | 0x80  # HasLinkTargetIDList | HasArguments | IsUnicode
+    return (
+        _lnk_header(flags)
+        + struct.pack("<H", len(items))
+        + items
+        + struct.pack("<H", len(args))
+        + args.encode("utf-16-le")
+        + b"\x00\x00\x00\x00"  # ExtraData terminal block
+    )
+
+
+def test_analyze_script_file_lnk_idlist_only_target(tmp_path):
+    args = _lnk_powershell_args()
+    path = _write(
+        tmp_path,
+        "idlist-only.lnk",
+        _build_idlist_only_lnk(_LNK_POWERSHELL_TARGET, args),
+    )
+
+    findings = analyze_script_file(path, "lnk")
+
+    pairs = {(f.kind, f.value) for f in findings}
+    assert any(f.kind == "lnk_target" and f.value.endswith("powershell.exe") for f in findings)
+    assert ("lnk_target", _LNK_POWERSHELL_TARGET) in pairs
+    assert ("lnk_suspicious", "lolbin target") in pairs
+    assert ("combo", "Encoded PowerShell Launch") in pairs
+
+
 def test_analyze_script_file_lnk_powershell_encoded(tmp_path):
     args = _lnk_powershell_args()
     path = _write(tmp_path, "invoice.lnk", _build_lnk(_LNK_POWERSHELL_TARGET, args))

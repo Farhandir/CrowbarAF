@@ -16,6 +16,7 @@ from analyzers.lnk import (
     LNK_MAGIC,
     MAX_LNK_BYTES,
     PADDED_ARGUMENTS_REASON,
+    effective_target,
     lnk_command_line,
     lnk_suspicious_reasons,
     parse_lnk,
@@ -637,7 +638,7 @@ def _analyze_lnk_file(file_path: str) -> list[Finding]:
         logger.info("[script] lnk note for %s: %s", file_path, note)
 
     findings: list[Finding] = []
-    target = info.env_target or info.target_path or info.relative_path
+    target = effective_target(info)
     if target:
         findings.append(_finding("lnk_target", target, 0.5))
     if info.arguments:
