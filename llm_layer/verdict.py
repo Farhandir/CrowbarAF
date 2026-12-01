@@ -9,6 +9,8 @@ Four states (never "clean"):
 
 C2-like detection is token based: a finding is only critical when it contains a
 URL/IP that is not a known schema/signature host or a version-like dotted number.
+In the file verdict, an IP (raw or URL host) is the strong "c2" signal; a finding whose
+only tokens are domain-name URLs is the medium "url" signal (still critical/fail-closed).
 The LLM-only high-confidence tier (Policy C v2) additionally requires a large
 enough analyzed surface, several suspicious functions, and at least three
 canonical behavior classes. Free-text behavior strings do not count as classes.
@@ -190,6 +192,33 @@ def c2_like_tokens(value: str) -> list[str]:
     return out
 
 
+def token_has_ip_host(token: str) -> bool:
+    """True for a raw IP token or a URL whose host is an IP literal; malformed URLs count as IP."""
+    host = token
+    if "://" in token:
+        try:
+            host = urlsplit(token).hostname or ""
+        except ValueError:
+            return True  # malformed: keep fail-closed (strong)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def is_domain_url_finding(f: Finding) -> bool:
+    """A critical finding whose only C2-like evidence is domain-name URL(s).
+
+    Such a finding stays critical (must-include, fail-closed), but in the file verdict it is a
+    medium ``url`` signal, not the strong ``c2`` signal: documentation, license and project URLs
+    are common in benign binaries. Raw IPs, IP-host URLs and high-confidence IoCs without a
+    URL token keep the strong ``c2`` signal.
+    """
+    tokens = c2_like_tokens(f.value or "")
+    return bool(tokens) and not any(token_has_ip_host(t) for t in tokens)
+
+
 def is_critical_finding(f: Finding) -> bool:
     """Findings that force must-include / fail-closed (YARA, high IOC, C2-like)."""
     src = (f.source or "").lower()
@@ -338,19 +367,25 @@ def compute_verdict(
     unverified = _unique_findings([f for f in all_critical if not f.verified])
     high = [f for f in critical if is_high_authority(f)]
     low = [f for f in critical if not is_high_authority(f)]
-    medium = [f for f in _unique_findings([f for f in findings if is_medium_authority(f)])
+    # Domain-name URLs: medium "url" signal; IPs and other critical IoCs: strong "c2" signal.
+    low_url = [f for f in low if is_domain_url_finding(f)]
+    low_c2 = [f for f in low if not is_domain_url_finding(f)]
+    medium =[f for f in _unique_findings([f for f in findings if is_medium_authority(f)])
               if not is_critical_finding(f)]
 
     # Independent evidence classes. A malicious verdict needs at least one
-    # strong signal (LLM-suspicious function, YARA, or C2-like string) plus a
+    # strong signal (LLM-suspicious function, YARA, or IP/IoC C2 string) plus a
     # second independent class. A single strong signal is escalated to review.
+    # A domain-name URL is a medium "url" class: it can corroborate, never stand in as strong.
     signals: set[str] = set()
     if susp:
         signals.add("llm")
     if high:
         signals.add("yara")
-    if low:
+    if low_c2:
         signals.add("c2")
+    if low_url:
+        signals.add("url")
     if any((f.source or "").lower() == "capa" for f in medium):
         signals.add("capa")
     if any((f.source or "").lower() == "import_combo" for f in medium):
@@ -364,7 +399,7 @@ def compute_verdict(
     two_signal = len(signals) >= 2 and bool(strong)
     # The script combo and a script URL come from the same analyzer (one pass over the
     # same text), so together they are not two independent signals: cap at review.
-    script_only = ("script" in signals and signals <= {"script", "c2"}
+    script_only = ("script" in signals and signals <= {"script", "c2", "url"}
                    and all((f.source or "").lower() == "script" for f in low))
     if script_only:
         two_signal = False
@@ -465,6 +500,21 @@ def compute_verdict(
         verdict = NO_EVIDENCE
         reasons.append("covered surface analyzed; no malicious evidence found")
 
+    # Tell the analyst why a sample with URL evidence is not malicious, and whether the URLs
+    # are the deciding factor (old policy: a domain URL was a strong C2 signal).
+    url_dependent = False
+    if low_url and verdict != MALICIOUS:
+        url_dependent = (require_two_signals and not strong and len(signals) >= 2)
+        reasons.append(f"{len(low_url)} domain URL finding(s) counted as medium evidence, not as "
+                       "C2 (documentation/project URLs are common in benign files); "
+                       "check the C2/URL candidate table")
+        if url_dependent:
+            reasons.append("URL-dependent: the verdict would be malicious if these domain URL(s) "
+                           "are C2 endpoints; review them first")
+    if verdict == NEEDS_REVIEW and signals and not strong:
+        reasons.append("not malicious: no strong signal (LLM-suspicious function, YARA, "
+                       "IP/IoC C2); only medium signal(s): " + ", ".join(sorted(signals)))
+
     if unverified and verdict != NEEDS_REVIEW:
         reasons.append(f"{len(unverified)} unverified critical finding(s) ignored as evidence")
     if fail_closed:
@@ -517,6 +567,8 @@ def compute_verdict(
             "high_authority": len(high),
             "medium_findings": len(medium),
             "c2_like": len(low),
+            "url_like": len(low_url),
+            "url_dependent": url_dependent,
             "conflicts": len(conflicts),
             "signals": sorted(signals),
             "two_signal": two_signal,
@@ -530,7 +582,8 @@ def compute_verdict(
         "critical_findings": [
             {"id": finding_id(f), "source": f.source, "kind": f.kind,
              "value": (f.value or "")[:160], "address": f.address,
-             "tier": "high" if is_high_authority(f) else "c2_like"}
+             "tier": ("high" if is_high_authority(f)
+                      else "url" if is_domain_url_finding(f) else "c2_like")}
             for f in critical[:20]
         ],
         "unverified_findings": [

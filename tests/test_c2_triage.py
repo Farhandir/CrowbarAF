@@ -256,7 +256,8 @@ def test_known_infrastructure_label_does_not_remove_c2_signal():
 
     out = run_reverser(_state_with_c2(), client=_RoutedClient("known_infrastructure"))
     verdict = out["verdict"]
-    assert "c2" in verdict["counts"]["signals"]
+    # A domain-name URL is the medium "url" signal; the advisory label never removes it.
+    assert "url" in verdict["counts"]["signals"]
     assert verdict["counts"]["c2_like"] >= 1
     assert verdict["verdict"] == "needs_review"
 
@@ -295,20 +296,20 @@ def _floss(value, finding_id="f1", verified=True):
 def test_report_markdown_section_with_defanged_tokens():
     rep = report.build(_state([_floss("http://evil.example/gate")]))
     md = report.render_markdown(rep)
-    assert "## C2 candidates (manual review)" in md
+    assert "## C2 / URL candidates (manual review)" in md
     assert "LLM labels are advisory; they do not change the verdict." in md
     assert "hxxp://evil[.]example/gate" in md
     assert "http://evil.example/gate" not in md
 
     html_out = report.render_html(rep)
-    assert "C2 candidates (manual review)" in html_out
+    assert "C2 / URL candidates (manual review)" in html_out
     assert "hxxp://evil[.]example/gate" in html_out
 
 
 def test_report_omits_section_without_candidates():
     rep = report.build(_state([_floss("http://schemas.microsoft.com/winfx/2006/xaml")]))
-    assert "## C2 candidates (manual review)" not in report.render_markdown(rep)
-    assert "C2 candidates (manual review)" not in report.render_html(rep)
+    assert "## C2 / URL candidates (manual review)" not in report.render_markdown(rep)
+    assert "C2 / URL candidates (manual review)" not in report.render_html(rep)
 
 
 def test_report_uses_state_verdict_review_and_defangs_it():
@@ -334,7 +335,7 @@ def test_verdict_core_is_unaffected_by_advisory_labels():
     functions = [_fn(offset="0x1", c_code="int f(){return 1;}")]
     base = compute_verdict(functions, findings, {})
     assert base["verdict"] == "needs_review"
-    assert "c2" in base["counts"]["signals"]
+    assert "url" in base["counts"]["signals"]  # domain URL: medium signal, still critical
     assert "c2_review" not in base
 
     candidates = collect_c2_candidates(findings, functions)

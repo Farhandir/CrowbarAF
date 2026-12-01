@@ -154,8 +154,8 @@ Deep dive: [`docs/EVIDENCE-CHANNEL.md`](docs/EVIDENCE-CHANNEL.md).
 
 | Verdict | Meaning |
 |---|---|
-| `malicious` | Corroborated signals (YARA/C2/LLM plus a second class) or high-confidence multi-function LLM evidence. |
-| `needs_review` | Medium-authority evidence (capa/import/IoC), a single strong signal, a C2-like string, or a conflict. |
+| `malicious` | Corroborated signals (YARA/IP C2/LLM plus a second class) or high-confidence multi-function LLM evidence. Domain-name URLs count as medium evidence (`url`), not as strong C2. |
+| `needs_review` | Medium-authority evidence (capa/import/IoC/domain URL), a single strong signal, a C2-like string, or a conflict. The reasons say when the verdict is URL-dependent. |
 | `unknown` | Coverage too low, packed sample, all functions unknown, tool/analysis failure. |
 | `no_evidence` | Fully covered surface analyzed; no malicious evidence found. |
 
