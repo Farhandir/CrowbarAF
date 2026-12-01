@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
 import nodes
@@ -93,6 +95,18 @@ class TestEntryNodeScript:
         assert out["route_flag"] != "script"
         assert out["sample"].route != "script"
         assert not out["sample"].file_type.startswith("script/")
+
+    def test_clean_script_prefix_with_appended_junk_routes_to_script(self, tmp_path, monkeypatch) -> None:
+        # S-13: ~13 KB of clean JS followed by 200 KB of opaque junk is still a script.
+        data = (_JS_DROPPER * 40).encode("ascii") + random.Random(1234).randbytes(200 * 1024)
+        path = _write(tmp_path, "dropper_padded.js", data)
+        _patch_scan(monkeypatch)
+
+        out = entry_node(AgentState(file_path=path))
+
+        assert out["route_flag"] == "script"
+        assert out["sample"].route == "script"
+        assert out["sample"].file_type == "script/js"
 
 
 # --------------------------------------------------------------------------- #

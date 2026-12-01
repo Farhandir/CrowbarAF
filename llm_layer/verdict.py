@@ -396,7 +396,9 @@ def compute_verdict(
            and (f.kind or "").lower() in SCRIPT_SIGNAL_KINDS for f in medium):
         signals.add("script")
     strong = signals & {"llm", "yara", "c2"}
-    two_signal = len(signals) >= 2 and bool(strong)
+    # c2 (IP/IoC string) and url (domain URL) are both network strings from the file: one class.
+    independent = signals - {"url"} if "c2" in signals else signals
+    two_signal = len(independent) >= 2 and bool(strong)
     # The script combo and a script URL come from the same analyzer (one pass over the
     # same text), so together they are not two independent signals: cap at review.
     script_only = ("script" in signals and signals <= {"script", "c2", "url"}

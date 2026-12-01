@@ -95,3 +95,36 @@ def test_unverified_domain_url_is_not_a_url_signal():
     assert result["verdict"] == "needs_review"
     assert "url" not in result["counts"]["signals"]
     assert result["counts"]["unverified_critical"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# c2 (IP/IoC string) and url (domain URL) are one network-string class
+# --------------------------------------------------------------------------- #
+IP_STRING = "connect 198.51.100.7:4444"
+EVIL_URL = "https://update-cdn.example.net/x"
+
+
+def test_ip_string_plus_domain_url_is_one_class_and_only_needs_review():
+    """Both are network strings from the file: together they are not two independent signals."""
+    result = compute_verdict([_fn()], [_floss(IP_STRING), _floss(EVIL_URL)], {"0x1": _benign()})
+    assert result["verdict"] == "needs_review"
+    assert result["counts"]["signals"] == ["c2", "url"]
+    assert result["counts"]["two_signal"] is False
+    assert "single strong signal (c2); corroboration required" in " | ".join(result["reasons"])
+
+
+def test_ip_string_plus_domain_url_plus_capa_is_malicious():
+    result = compute_verdict([_fn()], [_floss(IP_STRING), _floss(EVIL_URL), CAPA],
+                             {"0x1": _benign()})
+    assert result["verdict"] == "malicious"
+    assert result["counts"]["signals"] == ["c2", "capa", "url"]
+    assert result["counts"]["two_signal"] is True
+
+
+def test_domain_url_plus_llm_suspicious_is_two_classes_without_c2():
+    """A domain URL corroborates an independent class (llm) even though it is never strong."""
+    summaries = {"0x1": FunctionSummary(offset="0x1", summary="beacons to C2", suspicious=True)}
+    result = compute_verdict([_fn()], [_floss(EVIL_URL)], summaries)
+    assert result["verdict"] == "malicious"
+    assert result["counts"]["signals"] == ["llm", "url"]
+    assert "c2" not in result["counts"]["signals"]
