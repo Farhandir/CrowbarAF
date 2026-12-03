@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import math
@@ -360,6 +361,56 @@ def section_entropy(file_path: str) -> dict[str, float]:
     finally:
         if pe is not None:
             pe.close()
+
+
+# --------------------------------------------------------------------------- #
+# PE overlay: encrypted payload stored as text (hex/base64) to look low-entropy
+# --------------------------------------------------------------------------- #
+OVERLAY_MAX_BYTES = 64 * 1024 * 1024
+OVERLAY_MIN_TEXT = 16 * 1024  # shorter runs are keys, hashes or certificates
+OVERLAY_MIN_ENTROPY = 7.5
+_OVERLAY_HEX_RE = re.compile(rb"[0-9A-Fa-f\r\n]{%d,}" % OVERLAY_MIN_TEXT)
+_OVERLAY_B64_RE = re.compile(rb"[A-Za-z0-9+/=\r\n]{%d,}" % OVERLAY_MIN_TEXT)
+
+
+def _byte_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    total = len(data)
+    return -sum(n / total * math.log2(n / total) for n in Counter(data).values())
+
+
+def encoded_overlay_findings(pe: Any) -> list[Finding]:
+    """Text-encoded, encrypted data appended after the PE sections (never decoded further or run).
+
+    Hex text of an encrypted payload has an entropy of 4.0, so section/file entropy checks miss it.
+    """
+    if pe is None:
+        return []
+    try:
+        start = pe.get_overlay_data_start_offset()
+        if start is None:
+            return []
+        data = bytes(pe.__data__[start:start + OVERLAY_MAX_BYTES])
+        for name, pattern in (("hex", _OVERLAY_HEX_RE), ("base64", _OVERLAY_B64_RE)):
+            match = pattern.search(data)
+            if match is None:
+                continue
+            text = match.group().translate(None, b"\r\n")
+            if name == "hex":
+                raw = bytes.fromhex(text[:len(text) - len(text) % 2].decode("ascii"))
+            else:
+                text = text.rstrip(b"=")
+                raw = base64.b64decode(text[:len(text) - len(text) % 4])
+            entropy = _byte_entropy(raw)
+            if entropy >= OVERLAY_MIN_ENTROPY:
+                return [Finding(source="overlay", kind="encrypted_payload",
+                                value=f"{name}-encoded encrypted data appended to the executable "
+                                      f"({len(raw)} bytes decoded, entropy {entropy:.2f})")]
+        return []
+    except Exception as exc:  # noqa: BLE001 - the workflow must never crash
+        logger.warning("[static_feature_node] overlay check failed: %s: %s", type(exc).__name__, exc)
+        return []
 
 
 # --------------------------------------------------------------------------- #

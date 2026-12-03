@@ -55,7 +55,7 @@ def _to_function_infos(state, include_empty: bool = False) -> list[FunctionInfo]
 
 def _to_findings(state) -> list[Finding]:
     """Convert state.findings to the LLM layer type (merging is done in the pipeline)."""
-    return [
+    findings = [
         Finding(
             source=f.source,
             kind=f.kind,
@@ -67,6 +67,21 @@ def _to_findings(state) -> list[Finding]:
         )
         for f in getattr(state, "findings", []) or []
     ]
+    # Per-function capa hits are evidence for that function even when no global
+    # capa finding carried the address.
+    seen = {(f.source, f.value, f.address) for f in findings}
+    for d in getattr(state, "source_code", []) or []:
+        offset = getattr(d, "offset", "") or ""
+        for rule in getattr(d, "capa_hits", []) or []:
+            value = str(rule)
+            address = offset or None
+            key = ("capa", value, address)
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(Finding(source="capa", kind="rule", value=value,
+                                    address=address, confidence=1.0))
+    return findings
 
 
 def _c2_review(findings, functions, client, lazy_client: bool = False) -> dict:
@@ -198,7 +213,8 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
     verdict = compute_verdict(all_functions, findings, result.summaries,
                               packed=packed, analysis_failures=result.failures,
                               tool_failures=tool_failures,
-                              require_two_signals=two_signal, purpose=purpose)
+                              require_two_signals=two_signal, purpose=purpose,
+                              program_functions=getattr(state, "program_functions", 0) or 0)
     if purpose is not None:
         verdict["purpose"] = purpose
     truncated = getattr(client, "truncated_calls", 0)

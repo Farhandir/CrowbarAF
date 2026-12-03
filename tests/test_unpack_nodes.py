@@ -322,7 +322,7 @@ class TestDeepInspectionDotnet:
         monkeypatch.setattr(nodes, "_extract_dotnet_source", lambda path: "")
         captured = {}
 
-        def fake_ghidra(path, hints, findings=None, decoded_hints=None, errors=None):
+        def fake_ghidra(path, hints, findings=None, decoded_hints=None, errors=None, stats=None):
             captured.update(path=path, hints=hints, findings=findings, decoded_hints=decoded_hints)
             return [DecompiledFunction(offset="0x1", c_code="x")]
 
@@ -343,6 +343,28 @@ class TestDeepInspectionDotnet:
             "findings": state.findings,
             "decoded_hints": state.floss_hints,
         }
+
+    def test_ghidra_fallback_always_reports_dotnet_warning_first(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setenv("CROWBAR_TOOL_PROFILE", "deep")
+        monkeypatch.setattr(nodes, "build_dotnet_functions", lambda *a, **k: None)
+        monkeypatch.setattr(nodes, "_extract_dotnet_source", lambda path: "")
+
+        def fake_ghidra(path, hints, findings=None, decoded_hints=None, errors=None, stats=None):
+            errors.append("ghidra: decompiler failed")
+            stats["program_functions"] = 9
+            return []
+
+        monkeypatch.setattr(nodes, "run_ghidra", fake_ghidra)
+        state = self._dotnet_state(tmp_path / "a.exe", tool_errors=["existing"])
+
+        out = nodes.deep_inspection_node(state)
+
+        assert out["tool_errors"] == [
+            "existing",
+            "dotnet: source extraction failed; native Ghidra output of a .NET file is unreliable",
+            "ghidra: decompiler failed",
+        ]
+        assert out["program_functions"] == 9
 
     def test_core_profile_runs_nothing(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("CROWBAR_TOOL_PROFILE", "core")

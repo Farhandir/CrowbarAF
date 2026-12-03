@@ -102,12 +102,37 @@ def _append_error(errors: list[str] | None, message: str) -> None:
 
 
 
+def _add_program_functions(stats: dict[str, Any] | None, out_json_path: str) -> None:
+    """Adds ``program_functions`` from ``<out_json_path>.meta.json`` to ``stats``.
+
+    A missing, malformed or non-integer value leaves ``stats`` unchanged. The meta file is
+    written next to out.json by the Ghidra script; out.json itself keeps its list format.
+    """
+    if stats is None:
+        return
+    try:
+        with open(out_json_path + ".meta.json", "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(meta, dict):
+        return
+    value = meta.get("program_functions")
+    if not isinstance(value, int) or isinstance(value, bool):
+        return
+    current = stats.get("program_functions", 0)
+    if not isinstance(current, int) or isinstance(current, bool):
+        current = 0
+    stats["program_functions"] = current + value
+
+
 def run_ghidra(
     file_path: str,
     hints: list[dict[str, Any]],
     findings: list[BaseModel | dict[str, Any]] | None = None,
     decoded_hints: list[dict[str, Any]] | None = None,
     errors: list[str] | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> list[DecompiledFunction]:
     """Analyzes the target file with Ghidra; decompiles priority functions.
 
@@ -119,6 +144,8 @@ def run_ghidra(
     ``errors``: when a list, a ``"ghidra: ..."`` message is appended on every failure
     (missing analyzeHeadless, timeout, non-zero exit, missing/invalid out.json, unexpected
     exception) so the caller can record that Ghidra evidence is missing.
+    ``stats``: when a dict, a valid ``<out>.meta.json`` adds the real program function count
+    to ``stats["program_functions"]`` (starting from 0). Missing/invalid metadata is ignored.
 
     Ghidra is run even if ``hints`` and ``findings`` are empty; the script scans all
     functions and performs its own prioritization. It does not crash on error, timeout or
@@ -204,6 +231,8 @@ def run_ghidra(
             logger.error("[run_ghidra] out.json has an unexpected structure (not a list)")
             _append_error(errors, "out.json has an unexpected structure (not a list)")
             return []
+
+        _add_program_functions(stats, out_json_path)
 
         functions: list[DecompiledFunction] = []
         for item in raw:

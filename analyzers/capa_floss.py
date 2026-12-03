@@ -427,7 +427,9 @@ def run_capa(file_path: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
         cmd.append(file_path)
         proc = run_process_group(cmd, timeout=CAPA_TIMEOUT_SECONDS)
         if proc.returncode != 0:
-            stderr = proc.stderr.strip() or "stderr empty"
+            stderr = " ".join(proc.stderr.split()) or "stderr empty"
+            if re.search(r"target a supported\b.{0,40}\barchitecture", stderr):
+                return {"error": "capa does not support this architecture (x86/x86-64 only)"}, []
             return {"error": f"capa exited with code {proc.returncode}: {stderr}"}, []
 
         result = json.loads(proc.stdout)

@@ -44,7 +44,10 @@ def verify_claim(claim: Claim, code: str, findings: list[Finding],
     global_match = False
     for f in findings:
         val = _norm(f.value)
-        if not val or not (val in ev or ev in val):
+        # Require both sides to be meaningful before any substring test.
+        if len(val) < 4 or len(ev) < 4:
+            continue
+        if not (val in ev or ev in val):
             continue
         addr_local = (
             bool(function_offset) and bool(f.address)

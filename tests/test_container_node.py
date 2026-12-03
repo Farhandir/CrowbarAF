@@ -100,6 +100,7 @@ class FakeTools:
         self.capa_error = ""
         self.ghidra_error = ""
         self.ghidra_functions: list[DecompiledFunction] | None = None
+        self.ghidra_program_functions = 0
 
     def yara(self, file_path: str, rules_dir: str = "", errors: list[str] | None = None):
         self.yara_paths.append(file_path)
@@ -116,10 +117,14 @@ class FakeTools:
         return ({"matched_rules": list(self.capa_rules), "mitre_attack": [],
                  "malware_behavior": []}, list(self.capa_hints))
 
-    def ghidra(self, file_path, hints, findings, decoded_hints=None, errors=None):
+    def ghidra(self, file_path, hints, findings, decoded_hints=None, errors=None, stats=None):
         self.ghidra_paths.append(file_path)
         if self.ghidra_error and errors is not None:
             errors.append(self.ghidra_error)
+        if stats is not None and self.ghidra_program_functions:
+            stats["program_functions"] = (
+                stats.get("program_functions", 0) + self.ghidra_program_functions
+            )
         if self.ghidra_functions is not None:
             return list(self.ghidra_functions)
         return [DecompiledFunction(
@@ -260,6 +265,34 @@ def test_container_members_are_analyzed_and_attributed(tmp_path, monkeypatch):
     assert len(tools.floss_paths) == 2
     assert len(tools.capa_paths) == 2
     assert len(tools.ghidra_paths) == 2
+
+
+def test_container_adds_member_program_functions_to_existing_state(tmp_path, monkeypatch):
+    path = tmp_path / "installer.exe"
+    path.write_bytes(b"MZ installer")
+    tools = FakeTools()
+    tools.floss_iocs = []
+    tools.ghidra_program_functions = 7
+    specs = [_spec("a.exe", b"MZ a", "pe"), _spec("b.exe", b"MZ b", "pe")]
+    tools.install(monkeypatch, _extractor(specs))
+    monkeypatch.setattr(nodes, "list_container", lambda file_path: _listing())
+    state = AgentState(file_path=str(path), route_flag="native", program_functions=100)
+
+    out = nodes.container_node(state)
+
+    assert out["program_functions"] == 100 + 7 * 2
+
+
+def test_container_omits_program_functions_when_unknown(tmp_path, monkeypatch):
+    path = tmp_path / "installer.exe"
+    path.write_bytes(b"MZ installer")
+    tools = FakeTools()
+    tools.install(monkeypatch, _extractor([_spec("a.exe", b"MZ a", "pe")]))
+    monkeypatch.setattr(nodes, "list_container", lambda file_path: _listing())
+
+    out = nodes.container_node(_state(path))
+
+    assert "program_functions" not in out
 
 
 def test_member_cap_limits_heavy_tools_but_not_yara(tmp_path, monkeypatch):

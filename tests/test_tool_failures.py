@@ -265,3 +265,17 @@ def test_func_cap_is_applied_after_filtering_stubs() -> None:
 def test_agent_state_validates_without_tool_errors() -> None:
     state = AgentState.model_validate({"file_path": "x"})
     assert state.tool_errors == []
+
+
+def test_capa_unsupported_architecture_has_a_short_message(monkeypatch):
+    import subprocess
+
+    from analyzers import capa_floss
+
+    stderr = ("ERROR capa: Input file does not appear to target a supported  helpers.py:338\n"
+              "         architecture.      \n")
+    monkeypatch.setattr(capa_floss, "run_process_group",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 17, "", stderr))
+    out, hints = capa_floss.run_capa("x")
+    assert hints == []
+    assert out["error"] == "capa does not support this architecture (x86/x86-64 only)"

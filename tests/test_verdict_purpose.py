@@ -114,3 +114,12 @@ def test_pipeline_uses_the_purpose_vote():
     verdict = run_reverser(state, client=Client())["verdict"]
     assert verdict["verdict"] == "needs_review"
     assert verdict["purpose"]["votes"] == {"explained": 2, "total": 2}
+
+
+def test_coverage_uses_the_real_program_size():
+    fn = FunctionInfo(offset="0x1", name="f", c_code="int f(){return 1;}")
+    summaries = {"0x1": FunctionSummary(offset="0x1", summary="adds numbers", suspicious=False)}
+    assert compute_verdict([fn], [], summaries)["verdict"] == "no_evidence"
+    result = compute_verdict([fn], [], summaries, program_functions=100)
+    assert result["verdict"] == "unknown"
+    assert result["coverage"]["total"] == 100 and result["coverage"]["ratio"] == 0.01

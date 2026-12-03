@@ -49,6 +49,7 @@ from analyzers.binary import (
     file_range_entropy,
     is_elf,
     is_pe,
+    encoded_overlay_findings,
     match_import_combos,
     parse_execution_level,
     parse_readelf_dynsyms,
@@ -411,6 +412,7 @@ def static_feature_node(state: AgentState) -> dict[str, Any]:
     pe_metadata: list[Finding] = []
     try:
         pe_metadata = pe_metadata_findings(pe)
+        pe_metadata += encoded_overlay_findings(pe)
     except Exception as exc:  # noqa: BLE001 - a metadata error must not bring down the rest of the analysis
         logger.warning("[static_feature_node] could not read PE metadata: %s: %s", type(exc).__name__, exc)
     finally:
@@ -503,15 +505,20 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
 
         logger.warning("[deep_inspection_node] .NET source unavailable; native Ghidra fallback")
         ghidra_errors: list[str] = []
+        stats: dict[str, Any] = {}
         result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
                             decoded_hints=list(getattr(state, "floss_hints", []) or []),
-                            errors=ghidra_errors)
+                            errors=ghidra_errors, stats=stats)
         out: dict[str, Any] = {"source_code": result, "route_flag": "native"}
+        if stats.get("program_functions", 0) > 0:
+            out["program_functions"] = stats["program_functions"]
         new_findings = _syscall_findings(result)
         if new_findings:
             out["findings"] = merge_findings(state.findings, new_findings)
-        if ghidra_errors:
-            out["tool_errors"] = list(state.tool_errors) + ghidra_errors
+        dotnet_error = (
+            "dotnet: source extraction failed; native Ghidra output of a .NET file is unreliable"
+        )
+        out["tool_errors"] = list(state.tool_errors) + [dotnet_error] + ghidra_errors
         return out
 
     if state.source_code or state.route_flag != "native":
@@ -523,10 +530,13 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
         return {}
 
     ghidra_errors = []
+    stats: dict[str, Any] = {}
     result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
                         decoded_hints=list(getattr(state, "floss_hints", []) or []),
-                        errors=ghidra_errors)
+                        errors=ghidra_errors, stats=stats)
     out = {"source_code": result}
+    if stats.get("program_functions", 0) > 0:
+        out["program_functions"] = stats["program_functions"]
     new_findings = _syscall_findings(result)
     if new_findings:
         out["findings"] = merge_findings(state.findings, new_findings)
@@ -629,6 +639,7 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
 
         member_findings: list[Finding] = []
         member_functions: list[DecompiledFunction] = []
+        member_program_functions = 0
 
         # YARA runs on every executable member, including those beyond the analysis cap.
         for member in members:
@@ -667,13 +678,16 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
             )
 
             ghidra_errors: list[str] = []
+            stats: dict[str, Any] = {}
             functions = run_ghidra(
                 member.path,
                 capa_hints,
                 findings_for_member,
                 decoded_hints=floss_hints,
                 errors=ghidra_errors,
+                stats=stats,
             )
+            member_program_functions += int(stats.get("program_functions", 0) or 0)
             functions = _attribute_member_functions(functions, member.name)
 
             # Hints stay member-local; attribution (member name on every finding/address)
@@ -724,6 +738,9 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
             }
             for member in members
         ]
+        total_program_functions = (state.program_functions or 0) + member_program_functions
+        if total_program_functions > 0:
+            out["program_functions"] = total_program_functions
 
 
 def container_node(state: AgentState) -> dict[str, Any]:

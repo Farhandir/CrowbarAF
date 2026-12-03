@@ -378,6 +378,7 @@ def compute_verdict(
     min_coverage: float = 0.8,
     require_two_signals: bool = True,
     purpose: dict | None = None,
+    program_functions: int = 0,
 ) -> dict:
     """Compute the file-level verdict with explicit coverage and reasons."""
     summaries = summaries or {}
@@ -394,8 +395,12 @@ def compute_verdict(
               if f.offset in summaries and getattr(summaries[f.offset], "analysis_failed", False)]
     failed_offsets = {f.offset for f in failed}
     analyzed = [f for f in decompiled if f.offset in summaries and f.offset not in failed_offsets]
-    total = len(total_functions)
+    # Coverage is reported over the whole program. ``program_functions`` is the real function count;
+    # the exported list is only a selection (0 = unknown, older states).
+    selected = len(total_functions)
+    total = max(selected, program_functions) if selected else 0
     coverage = round(len(analyzed) / total, 3) if total else 0.0
+    selected_coverage = len(analyzed) / selected if selected else 0.0
 
     susp = [f for f in analyzed if summaries[f.offset].suspicious is True]
     unknown_fns = [f for f in analyzed if summaries[f.offset].suspicious is None]
@@ -468,13 +473,13 @@ def compute_verdict(
     llm_high = (require_two_signals and bool(susp) and not llm_explained
                 and len(susp) >= LLM_MIN_SUSPICIOUS
                 and len(behavior_classes) >= LLM_MIN_BEHAVIORS
-                and coverage >= LLM_MIN_COVERAGE
+                and selected_coverage >= LLM_MIN_COVERAGE
                 and len(analyzed) >= LLM_MIN_ANALYZED)
     llm_small_surface = (not llm_high and bool(susp)
                          and strong == {"llm"}
                          and len(susp) >= LLM_MIN_SUSPICIOUS
                          and len(behavior_classes) >= LLM_MIN_BEHAVIORS
-                         and coverage >= LLM_MIN_COVERAGE
+                         and selected_coverage >= LLM_MIN_COVERAGE
                          and len(analyzed) < LLM_MIN_ANALYZED)
 
     conflicts = []

@@ -69,7 +69,8 @@ def test_summarize_batch_missing_function_is_unknown_not_benign():
     fns = [_fn("0x1"), _fn("0x2")]
     summaries, _, _ = summarize_batch(BatchClient(omit="0x2"), fns, [], budget_tokens=1000)
     assert summaries["0x2"].suspicious is None
-    assert summaries["0x2"].summary == ""
+    assert summaries["0x2"].summary == "(could not be analyzed)"
+    assert summaries["0x2"].analysis_failed is True
 
 
 def test_analyze_batch_uses_one_call_for_two_functions():
