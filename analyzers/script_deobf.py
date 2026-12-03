@@ -346,7 +346,10 @@ def _b64_run_re(min_length: int) -> re.Pattern[str]:
     return re.compile(rf"[A-Za-z0-9+/]{{{min_length},}}={{0,2}}")
 
 
-_B64_LINE_STRIP_RE = re.compile(r"[\s\"'`+&,;]")
+_B64_LINE_STRIP_RE = re.compile(r"[\s\"'`&,;]")
+# "+" is also a base64 character: only a stand-alone one (between quotes/spaces) is an operator.
+# A trailing " _" is the VBScript line continuation.
+_CONCAT_PLUS_RE = re.compile(r"(?:(?<=[\s\"'`])|^)\+(?=[\s\"'`]|$)|\s_\s*$")
 _B64_LINE_RE = re.compile(r"[A-Za-z0-9+/]+")
 _STRING_LITERAL_RE = re.compile(_STRING_LITERAL)
 # Assignment prefix of a chunk line: ``$s += '...'``, ``s = s + "..."``,
@@ -389,7 +392,7 @@ def _iter_base64_candidates(text: str):
     for line in io.StringIO(text):
         candidate = _line_chunk_candidate(line)
         if candidate is None:
-            candidate = _B64_LINE_STRIP_RE.sub("", line)
+            candidate = _B64_LINE_STRIP_RE.sub("", _CONCAT_PLUS_RE.sub("", line))
         cleaned = candidate.rstrip("=")
         if len(cleaned) >= _MIN_B64_LINE and _B64_LINE_RE.fullmatch(cleaned):
             chunks.append(cleaned)
@@ -398,6 +401,10 @@ def _iter_base64_candidates(text: str):
             continue  # blank lines inside a sequence must not break the join
         if chunks:
             joined = "".join(chunks)
+            # The last line of wrapped base64 is usually shorter than the others.
+            if cleaned and _B64_LINE_RE.fullmatch(cleaned) and (
+                    candidate.endswith("=") or (len(joined) + len(cleaned)) % 4 == 0):
+                joined += cleaned
             if len(joined) >= _MIN_B64_LINE:
                 yield joined, "lines"
             chunks = []

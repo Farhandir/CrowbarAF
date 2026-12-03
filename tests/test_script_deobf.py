@@ -12,6 +12,8 @@ import hashlib
 import random
 import time
 
+import pytest
+
 import analyzers.script_deobf as deobf
 from analyzers.script import extract_script_iocs
 from analyzers.script_deobf import (
@@ -270,6 +272,18 @@ def test_gzip_payload_is_decompressed():
     matching = [layer for layer in result.layers if URL in layer.text]
     assert matching, result.layers
     assert matching[0].transform == "base64>gzip"
+
+
+@pytest.mark.parametrize("wrap", ["{}", '"{}" +', '+ "{}"', '"{}" & _'])
+def test_wrapped_base64_keeps_plus_characters_and_the_short_last_line(wrap):
+    # mtime chosen so the encoded header contains "+"; random text keeps the payload long.
+    noise = random.Random(3).randbytes(150).hex()
+    blob = _b64(gzip.compress((FILLER * 10 + noise + URL).encode(), mtime=1710867443))
+    assert "+" in blob[:16]
+    lines = [blob[i:i + 76] for i in range(0, len(blob), 76)]
+    assert len(lines) > 2 and len(lines[-1]) < 60
+    result = deobfuscate("\n".join(wrap.format(line) for line in lines))
+    assert any(URL in layer.text for layer in result.layers)
 
 
 def test_xor_pe_payload_is_detected_with_key_in_transform():
