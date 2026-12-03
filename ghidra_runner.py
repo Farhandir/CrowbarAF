@@ -117,6 +117,9 @@ def _add_program_functions(stats: dict[str, Any] | None, out_json_path: str) -> 
         return
     if not isinstance(meta, dict):
         return
+    symbols = meta.get("author_symbols")
+    if isinstance(symbols, dict):
+        stats["author_symbols"] = {str(k): str(v) for k, v in symbols.items()}
     value = meta.get("program_functions")
     if not isinstance(value, int) or isinstance(value, bool):
         return

@@ -85,3 +85,21 @@ def test_file_verdict_still_counts_the_c2_signal():
     v = compute_verdict([user, other], findings, summaries)
     assert "c2" in v["counts"]["signals"]
     assert v["verdict"] == "malicious"
+
+
+def test_unlinked_domain_url_does_not_distrust_every_function():
+    from llm_layer.types import Finding, FunctionInfo, FunctionSummary
+    from llm_layer.verdict import apply_fail_closed, compute_verdict, linked_critical_ids
+
+    fn = FunctionInfo(offset="0x1", name="f", c_code="int f(){return 1;}")
+
+    def run(value, source="floss"):
+        findings = [Finding(source=source, kind="url", value=value, address=None, confidence=1.0)]
+        summary = apply_fail_closed(FunctionSummary(offset="0x1", summary="adds", suspicious=False), fn,
+                                    findings, linked_critical_ids(findings, [fn]))
+        return summary.suspicious, compute_verdict([fn], findings, {"0x1": summary})["verdict"]
+
+    assert run("# see https://wiki.example.org/Types") == (False, "needs_review")  # file stays in review
+    assert run("http://185.220.101.7/gate.php")[0] is None      # IP: every function stays distrusted
+    assert run("https://evil.example/x 10.0.0.5")[0] is None    # any IP in the string counts
+    assert run("Rule https://evil.example", source="yara")[0] is None

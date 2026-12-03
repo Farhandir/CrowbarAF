@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 
+from .anonymize import anonymize_functions
 from .c2_triage import (collect_c2_candidates, deterministic_review, sort_review,
                         triage_c2_candidates)
 from .factory import from_env
@@ -22,6 +23,12 @@ logger = logging.getLogger(__name__)
 def _c2_triage_enabled() -> bool:
     """Advisory C2 triage is on by default; CROWBAR_LLM_C2_TRIAGE=0 disables it."""
     return os.getenv("CROWBAR_LLM_C2_TRIAGE", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _anonymize_enabled() -> bool:
+    """Author-chosen names are hidden from the LLM by default; CROWBAR_LLM_ANONYMIZE=0 disables it."""
+    return os.getenv("CROWBAR_LLM_ANONYMIZE", "1").strip().lower() not in (
         "0", "false", "no", "off")
 
 
@@ -142,6 +149,13 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
         return {"intent_analysis": "No functions to analyze (empty Ghidra output).",
                 "verdict": verdict}
 
+    # The LLM and the claim verifier see neutral names; verdict and state keep the originals.
+    llm_functions, c2_functions = functions, all_functions
+    if _anonymize_enabled():
+        symbols = getattr(state, "author_symbols", None) or {}
+        llm_functions = anonymize_functions(functions, all_functions, symbols)
+        c2_functions = anonymize_functions(all_functions, all_functions, symbols)
+
     client = client or from_env()
     max_workers = int(os.getenv("CROWBAR_LLM_MAX_WORKERS", "1"))
     cache_path = os.getenv("CROWBAR_LLM_CACHE", "")
@@ -157,7 +171,7 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
     single_pass_max = int(os.getenv("CROWBAR_LLM_SINGLE_PASS_MAX", "40"))
     use_single_pass = single_pass and len(functions) <= single_pass_max
     batch_size = max(1, batch_size)
-    result = analyze(functions, findings, client, budget_tokens=budget_tokens,
+    result = analyze(llm_functions, findings, client, budget_tokens=budget_tokens,
                      max_workers=max_workers, cache=cache,
                      low_priority_budget=low_budget, min_priority=min_priority,
                      batch_size=batch_size, single_pass=use_single_pass)
@@ -206,7 +220,7 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
     if _purpose_enabled() and any(s.suspicious for s in result.summaries.values()):
         caps = capabilities.get("matched_rules") if isinstance(capabilities, dict) else None
         purpose = vote_purpose(
-            functions, result.summaries, findings, client,
+            llm_functions, result.summaries, findings, client,
             file_type=getattr(getattr(state, "sample", None), "file_type", "") or "",
             capa_rules=[str(r) for r in caps or []],
             votes=int(os.getenv("CROWBAR_LLM_PURPOSE_VOTES", "3")))
@@ -221,7 +235,7 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
     if isinstance(truncated, int) and truncated:
         verdict["llm_truncated_calls"] = truncated
     # Advisory only: the labels are reported, never fed back into the verdict.
-    verdict["c2_review"] = _c2_review(findings, all_functions, client)
+    verdict["c2_review"] = _c2_review(findings, c2_functions, client)
     return {"source_code": updated, "intent_analysis": intent, "verdict": verdict}
 
 
