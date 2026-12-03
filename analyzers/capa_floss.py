@@ -9,7 +9,7 @@ import re
 import subprocess
 from typing import Any
 
-from analyzers.common import _unique
+from analyzers.common import _unique, run_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -178,15 +178,7 @@ def run_floss_with_hints(file_path: str) -> tuple[list[str], list[dict[str, Any]
     built-in static strings fallback supplies the IoCs (no hints); the flow does not crash.
     """
     try:
-        proc = subprocess.run(
-            ["floss", "-j", file_path],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=FLOSS_TIMEOUT_SECONDS,
-            check=False,
-        )
+        proc = run_process_group(["floss", "-j", file_path], timeout=FLOSS_TIMEOUT_SECONDS)
         if proc.returncode != 0:
             stderr = proc.stderr.strip() or "stderr empty"
             msg = f"floss exited with code {proc.returncode}: {stderr}"
@@ -433,15 +425,7 @@ def run_capa(file_path: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
         if rules:
             cmd += ["-r", rules]
         cmd.append(file_path)
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=CAPA_TIMEOUT_SECONDS,
-            check=False,
-        )
+        proc = run_process_group(cmd, timeout=CAPA_TIMEOUT_SECONDS)
         if proc.returncode != 0:
             stderr = proc.stderr.strip() or "stderr empty"
             return {"error": f"capa exited with code {proc.returncode}: {stderr}"}, []

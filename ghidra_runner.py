@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from analyzers.common import run_process_group as _run_process_group
 from import_combos import combo_api_map
 from state import DecompiledFunction
 from syscall_tables import SYSCALL_TABLES
@@ -101,42 +101,6 @@ def _append_error(errors: list[str] | None, message: str) -> None:
 
 
 
-def _kill_group(pgid: int) -> None:
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
-def _run_process_group(
-    cmd: list[str], *, timeout: float, env: dict[str, str]
-) -> subprocess.CompletedProcess:
-    """Runs ``cmd`` in its own session and kills the whole process group when it ends.
-
-    ``subprocess.run`` only kills the direct child on timeout; the PyGhidra launcher spawns a
-    JVM and decompiler processes that would otherwise be orphaned (ppid 1) and keep using
-    gigabytes of memory. The group is also killed after a normal exit to reap stragglers.
-    Raises ``subprocess.TimeoutExpired`` like ``subprocess.run``.
-    """
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc.pid)
-        proc.communicate()
-        raise
-    finally:
-        _kill_group(proc.pid)
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
 
 def run_ghidra(
     file_path: str,

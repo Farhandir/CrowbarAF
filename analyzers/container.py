@@ -33,6 +33,12 @@ RUNTIME_NAME_PREFIXES = ("msvcp", "vcruntime", "ucrtbase", "api-ms-win-", "concr
 LIST_TIMEOUT = 60
 ENTROPY_MAX_BYTES = 32 * 1024 * 1024
 SCRIPT_EXTENSIONS = frozenset({".ps1", ".vbs", ".js", ".jse", ".vbe", ".hta", ".bat", ".cmd", ".sh", ".py", ".nsi"})
+# Partial extraction (archive over the count/size limits): entries are chosen from the listing
+# by name. Executable-looking names first, then scripts; a few slots are reserved for the
+# largest other entries so an encrypted payload blob is not skipped.
+EXECUTABLE_EXTENSIONS = frozenset({".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".com", ".so", ".elf", ".bin", ""})
+LARGE_DATA_SLOTS = 20
+PARTIAL_EXTRACTION_KIND = "partial_extraction"
 
 _CHUNK_SIZE = 1024 * 1024
 _MAGIC_READ_BYTES = 4096
@@ -125,10 +131,11 @@ def _parse_listing(stdout: str) -> tuple[str, list[dict]]:
             if stripped.startswith(_ENTRY_SEPARATOR):
                 in_entries = True
                 continue
-            if not archive_type:
-                key, sep, value = line.partition(" = ")
-                if sep and key.strip() == "Type":
-                    archive_type = value.strip().lower()
+            # Nested archives (an NSIS installer is "Type = PE" then "Type = Nsis") list one
+            # header block per level, outermost first: the last Type is the archive 7-Zip opens.
+            key, sep, value = line.partition(" = ")
+            if sep and key.strip() == "Type":
+                archive_type = value.strip().lower()
             continue
         if not stripped:
             flush()
@@ -314,12 +321,15 @@ def _collect_members(dest_dir: str, errors: list[str]) -> list[Member]:
     return members
 
 
-def extract_container(file_path: str, dest_dir: str, listing: ContainerListing) -> tuple[list[Member], list[str]]:
+def extract_container(
+    file_path: str, dest_dir: str, listing: ContainerListing, notes: list[str] | None = None
+) -> tuple[list[Member], list[str]]:
     """Safely extracts an archive into ``dest_dir`` and classifies the extracted files.
 
     Refuses (with a prefixed error and no extraction) on a failed listing, an unsupported
-    type, encrypted entries, or when the member count / total size exceeds the limits.
-    Never raises.
+    type or encrypted entries. Over the member count / total size limits only the entries
+    chosen by :func:`select_entries` are extracted and a note is added to ``notes`` (a scope
+    reduction, not a tool failure). Never raises.
     """
     errors: list[str] = []
 
@@ -333,17 +343,22 @@ def extract_container(file_path: str, dest_dir: str, listing: ContainerListing) 
         errors.append(_ERROR_PREFIX + "archive contains encrypted entries; not extracting")
         return [], errors
 
-    member_count = len(listing.entries)
-    if member_count > MAX_MEMBERS:
-        errors.append(_ERROR_PREFIX + f"too many entries ({member_count} > {MAX_MEMBERS}); not extracting")
-        return [], errors
-
-    total_bytes = sum(int(entry.get("size") or 0) for entry in listing.entries)
-    if total_bytes > MAX_TOTAL_BYTES:
-        errors.append(
-            _ERROR_PREFIX + f"extracted size too large ({total_bytes} > {MAX_TOTAL_BYTES} bytes); not extracting"
-        )
-        return [], errors
+    files = [entry for entry in listing.entries if not entry.get("folder")]
+    total_bytes = sum(int(entry.get("size") or 0) for entry in files)
+    selected: list[dict] | None = None
+    if len(files) > MAX_MEMBERS or total_bytes > MAX_TOTAL_BYTES:
+        # Over the limits: extract a chosen subset instead of nothing, so padding an archive
+        # with many (or huge) files cannot hide its executables from the analysis.
+        selected = select_entries(files, MAX_MEMBERS, MAX_TOTAL_BYTES)
+        if notes is not None:
+            notes.append(
+                f"partial extraction: {len(selected)} of {len(files)} entries "
+                f"({sum(int(e.get('size') or 0) for e in selected)} of {total_bytes} bytes; limits "
+                f"CROWBAR_CONTAINER_MAX_FILES={MAX_MEMBERS}, CROWBAR_CONTAINER_MAX_BYTES={MAX_TOTAL_BYTES})"
+            )
+        if not selected:
+            errors.append(_ERROR_PREFIX + "no entry fits the extraction limits; not extracting")
+            return [], errors
 
     try:
         os.makedirs(dest_dir, exist_ok=True)
@@ -352,6 +367,18 @@ def extract_container(file_path: str, dest_dir: str, listing: ContainerListing) 
         return [], errors
 
     cmd = ["7z", "x", "-y", "-bd", _DUMMY_PASSWORD, f"-o{dest_dir}", file_path]
+    if selected is not None:
+        # Names come from the archive (attacker-controlled): pass them in a list file with
+        # wildcard matching disabled (-spd); a list file entry is never parsed as a switch.
+        list_path = dest_dir.rstrip("/\\") + ".list"
+        try:
+            with open(list_path, "w", encoding="utf-8") as fh:
+                fh.write("".join(entry["path"] + "\n" for entry in selected))
+        except OSError as exc:
+            errors.append(_ERROR_PREFIX + f"could not write the extraction list: {exc}")
+            return [], errors
+        cmd = ["7z", "x", "-y", "-bd", "-spd", "-scsUTF-8", _DUMMY_PASSWORD, f"-o{dest_dir}",
+               file_path, f"@{list_path}"]
     if _run_tool(cmd, EXTRACT_TIMEOUT) is None:
         errors.append(_ERROR_PREFIX + "7-Zip extraction failed (missing tool, timeout or non-zero exit)")
 
@@ -364,6 +391,47 @@ def extract_container(file_path: str, dest_dir: str, listing: ContainerListing) 
 
     members.sort(key=lambda member: member.name)
     return members, errors
+
+
+def _entry_rank(entry: dict) -> int:
+    extension = _member_extension(str(entry.get("path") or ""))
+    if extension in EXECUTABLE_EXTENSIONS:
+        return 0
+    if extension in SCRIPT_EXTENSIONS:
+        return 1
+    return 2
+
+
+def select_entries(entries: list[dict], max_files: int, max_bytes: int) -> list[dict]:
+    """Chooses listing entries to extract when an archive is over the limits.
+
+    The ``LARGE_DATA_SLOTS`` largest other entries are taken first (an encrypted payload is
+    usually the biggest data file), then executable-looking names, then scripts, each by
+    size (largest first). Entries that would exceed ``max_bytes`` are skipped. Deterministic.
+    """
+    # A control character (newline) in a name would split it in the 7-Zip list file.
+    files = [entry for entry in entries
+             if not entry.get("folder") and entry.get("path")
+             and not any(ord(ch) < 32 for ch in str(entry["path"]))]
+
+    def size(entry: dict) -> int:
+        return int(entry.get("size") or 0)
+
+    by_size = sorted(files, key=lambda e: (-size(e), str(e["path"])))
+    large_data = [e for e in by_size if _entry_rank(e) == 2][:min(LARGE_DATA_SLOTS, max_files)]
+    ordered = large_data + [e for e in sorted(files, key=lambda e: (_entry_rank(e), -size(e), str(e["path"])))
+                            if _entry_rank(e) < 2]
+
+    chosen: list[dict] = []
+    used = 0
+    for entry in ordered:
+        if len(chosen) >= max_files:
+            break
+        if used + size(entry) > max_bytes:
+            continue
+        chosen.append(entry)
+        used += size(entry)
+    return chosen
 
 
 def select_members(members: list[Member], max_analyzed: int) -> list[Member]:

@@ -207,16 +207,44 @@ def token_has_ip_host(token: str) -> bool:
     return True
 
 
+# Private (RFC 1918) ranges. Explicit list: ``ip.is_private`` also covers documentation ranges.
+_PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in
+                      ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+# Text before a token that sits inside an SVG path attribute (d="M2 9 ... 0-1.5.75.75").
+_SVG_PATH_RE = re.compile(r"<path\b[^<>]*\bd=[\"'][^\"'<>]*$", re.IGNORECASE)
+
+
+def _is_weak_ip_token(token: str, text: str) -> bool:
+    """A LAN address or an SVG coordinate run: not a strong C2 endpoint on its own."""
+    host = token
+    if "://" in token:
+        try:
+            host = urlsplit(token).hostname or ""
+        except ValueError:
+            return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if any(ip in net for net in _PRIVATE_NETS):
+        return True
+    # Every occurrence must be a coordinate; one use outside a path keeps the token strong.
+    spots = [m.start() for m in re.finditer(re.escape(token), text)]
+    return bool(spots) and all(_SVG_PATH_RE.search(text[:i]) for i in spots)
+
+
 def is_domain_url_finding(f: Finding) -> bool:
-    """A critical finding whose only C2-like evidence is domain-name URL(s).
+    """A critical finding whose only C2-like evidence is domain-name URL(s) or weak IPs.
 
     Such a finding stays critical (must-include, fail-closed), but in the file verdict it is a
     medium ``url`` signal, not the strong ``c2`` signal: documentation, license and project URLs
-    are common in benign binaries. Raw IPs, IP-host URLs and high-confidence IoCs without a
+    are common in benign binaries. Private (LAN) IPs and SVG path coordinates that look like an IP
+    are treated the same way. Public raw IPs, IP-host URLs and high-confidence IoCs without a
     URL token keep the strong ``c2`` signal.
     """
     tokens = c2_like_tokens(f.value or "")
-    return bool(tokens) and not any(token_has_ip_host(t) for t in tokens)
+    return bool(tokens) and not any(
+        token_has_ip_host(t) and not _is_weak_ip_token(t, f.value or "") for t in tokens)
 
 
 def is_critical_finding(f: Finding) -> bool:
@@ -327,6 +355,19 @@ def apply_fail_closed(summary: FunctionSummary, fn: FunctionInfo,
     return summary
 
 
+def purpose_explains_behavior(purpose: dict | None) -> bool:
+    """True only for a valid whole-program assessment that leaves nothing unexplained.
+
+    Fail-closed: no answer, an unclear/malicious assessment, any listed behavior (even one with an
+    unusable offset), or a suspicious function the model was not shown keeps the llm signal strong.
+    """
+    return bool(purpose and purpose.get("llm") is True
+                and purpose.get("assessment") in ("benign_tool", "dual_use")
+                and not purpose.get("unexplained")
+                and not purpose.get("dropped_unexplained")
+                and not purpose.get("suspicious_omitted"))
+
+
 def compute_verdict(
     functions: list[FunctionInfo],
     findings: list[Finding],
@@ -336,6 +377,7 @@ def compute_verdict(
     analysis_failures: list[str] | None = None,
     min_coverage: float = 0.8,
     require_two_signals: bool = True,
+    purpose: dict | None = None,
 ) -> dict:
     """Compute the file-level verdict with explicit coverage and reasons."""
     summaries = summaries or {}
@@ -395,7 +437,11 @@ def compute_verdict(
     if any((f.source or "").lower() == "script"
            and (f.kind or "").lower() in SCRIPT_SIGNAL_KINDS for f in medium):
         signals.add("script")
-    strong = signals & {"llm", "yara", "c2"}
+    # Functions are judged one by one, so legitimate tools look suspicious. When the whole-program
+    # assessment explains every behavior, the llm signal is medium: it can corroborate, not decide.
+    # It never removes evidence: YARA/C2 signals are untouched and the verdict stays needs_review.
+    llm_explained = bool(susp) and purpose_explains_behavior(purpose)
+    strong = signals & ({"yara", "c2"} if llm_explained else {"llm", "yara", "c2"})
     # c2 (IP/IoC string) and url (domain URL) are both network strings from the file: one class.
     independent = signals - {"url"} if "c2" in signals else signals
     two_signal = len(independent) >= 2 and bool(strong)
@@ -419,7 +465,7 @@ def compute_verdict(
         for label, words in BEHAVIOR_KEYWORDS.items():
             if any(_keyword_matches(word, text) for word in words):
                 behavior_classes.add(label)
-    llm_high = (require_two_signals and bool(susp)
+    llm_high = (require_two_signals and bool(susp) and not llm_explained
                 and len(susp) >= LLM_MIN_SUSPICIOUS
                 and len(behavior_classes) >= LLM_MIN_BEHAVIORS
                 and coverage >= LLM_MIN_COVERAGE
@@ -461,6 +507,8 @@ def compute_verdict(
                 f"LLM-only signal on small surface ({len(analyzed)} analyzed function(s) "
                 f"< {LLM_MIN_ANALYZED}); manual review"
             )
+    elif require_two_signals and llm_explained:
+        verdict = NEEDS_REVIEW
     elif not require_two_signals and susp:
         verdict = MALICIOUS
         reasons.append(f"{len(susp)} suspicious function(s)")
@@ -502,6 +550,10 @@ def compute_verdict(
         verdict = NO_EVIDENCE
         reasons.append("covered surface analyzed; no malicious evidence found")
 
+    if llm_explained and verdict == NEEDS_REVIEW:
+        reasons.append(f"{len(susp)} suspicious function(s) are consistent with the program's "
+                       "apparent purpose (LLM assessment, not proof of safety)")
+
     # A failed tool (capa killed, YARA rules not compiled, Ghidra timeout) means its evidence is
     # missing. It must be visible whatever the verdict; it can only make "no_evidence" unknown.
     if tool_failures and verdict != UNKNOWN:
@@ -515,7 +567,8 @@ def compute_verdict(
     if low_url and verdict != MALICIOUS:
         url_dependent = (require_two_signals and not strong and len(signals) >= 2)
         reasons.append(f"{len(low_url)} domain URL finding(s) counted as medium evidence, not as "
-                       "C2 (documentation/project URLs are common in benign files); "
+                       "C2 (documentation/project URLs and LAN addresses are common in "
+                       "benign files); "
                        "check the C2/URL candidate table")
         if url_dependent:
             reasons.append("URL-dependent: the verdict would be malicious if these domain URL(s) "
@@ -593,6 +646,7 @@ def compute_verdict(
             "two_signal": two_signal,
             "single_strong_signal": bool(strong) and not two_signal,
             "llm_high_confidence": llm_high,
+            "llm_explained": llm_explained,
             "behavior_classes": len(behavior_classes),
             "total_functions": total,
             "decompiled_functions": len(decompiled),

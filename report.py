@@ -141,6 +141,7 @@ def _analyst_summary(
     cov = v4.get("coverage") or {}
     url_like = _as_int(counts.get("url_like"))
     signals = [{"name": str(s), "strength": "strong" if str(s).lower() in STRONG_SIGNALS
+                and not (str(s).lower() == "llm" and counts.get("llm_explained"))
                 else "medium"} for s in (counts.get("signals") or [])]
     why = [defang_text(str(x)) for x in
            (v4.get("reasons") or v4.get("unknown_reasons") or [])]
@@ -182,6 +183,9 @@ def _analyst_summary(
                 not_analyzed = _as_int(cov.get("total")) - _as_int(cov.get("analyzed"))
             review_first.append(f"Coverage {ratio:.0%} is below {min_required:.0%}: "
                                 f"{_as_int(not_analyzed)} function(s) not analyzed.")
+        for item in ((v4.get("purpose") or {}).get("unexplained") or [])[:5]:
+            review_first.append(f"Not explained by the program's purpose (LLM): {item.get('offset')} "
+                                + defang_text(str(item.get("behavior") or "")))
         review_first += [defang_text(str(x)) for x in (v4.get("next_actions") or [])]
 
     blobs = [f for f in (findings or [])
@@ -193,6 +197,12 @@ def _analyst_summary(
             f"{len(blobs)} encrypted/compressed payload blob(s) inside the container could not be "
             f"analyzed statically (e.g. {defang_text(str(example))}); recover the payload or analyze "
             "dynamically in a sandbox.")
+    partial = [f for f in (findings or [])
+               if str(f.get("source") or "").lower() == "container"
+               and str(f.get("kind") or "").lower() == "partial_extraction"]
+    for f in partial:
+        review_first.append("Container only partially extracted (" + defang_text(str(f.get("value") or ""))
+                            + "); members outside the selection were not analyzed.")
     skipped = [m for m in ((container or {}).get("members") or [])
                if isinstance(m, dict) and m.get("kind") in ("pe", "elf")
                and not m.get("analyzed")]
@@ -202,6 +212,111 @@ def _analyst_summary(
 
     return {"verdict": state_v, "signals": signals, "why": why,
             "review_first": review_first}
+
+
+def _technique_name(entry) -> str:
+    """'T1083 - File and Directory Discovery (Discovery)' -> 'File and Directory Discovery'."""
+    text = str(entry or "").strip()
+    if " - " in text:
+        text = text.split(" - ", 1)[1]
+    return re.sub(r"\s*\([^()]*\)\s*$", "", text).strip()
+
+
+def _overview(state: dict, v4: dict, container: dict, yara_count: int) -> str:
+    """Deterministic narrative paragraph summarizing the whole file (template, no LLM call)."""
+    sample = state.get("sample", {}) or {}
+    caps = state.get("capabilities", {}) or {}
+    findings = state.get("findings", []) or []
+    counts = v4.get("counts") or {}
+    cov = v4.get("coverage") or {}
+    S: list[str] = []
+
+    ftype = str(sample.get("file_type") or "unknown")
+    arch = str(sample.get("arch") or "unknown")
+    packer = str(sample.get("packer") or "none")
+    article = "an" if ftype[:1].upper() in "AEIOU" else "a"
+    first = f"The file is {article} {defang_text(ftype)} sample ({defang_text(arch)})"
+    if packer.lower() not in ("", "none", "unknown"):
+        first += f", packed with {defang_text(packer)}"
+    S.append(first + ".")
+
+    members = container.get("members") or []
+    if members:
+        exe = sum(1 for m in members if m.get("kind") in ("pe", "elf"))
+        line = (f"It is a container with {len(members)} extracted member(s): {exe} executable(s), "
+                f"{container.get('analyzed', 0)} analyzed")
+        if container.get("encrypted"):
+            line += f", {container['encrypted']} encrypted/compressed blob(s) that static analysis cannot open"
+        S.append(line + ".")
+
+    verdict = str(v4.get("verdict") or "") if v4 else ""
+    signals = [str(s) for s in (counts.get("signals") or [])]
+    sig = ", ".join(signals) if signals else "no signal"
+    if verdict == "malicious":
+        S.append(f"CrowbarAF classifies it as malicious because independent signals agree ({sig}).")
+    elif verdict == "needs_review":
+        S.append(f"CrowbarAF marks it as needs_review: there is suspicious evidence ({sig}) but not "
+                 "enough independent corroboration for a malicious verdict.")
+    elif verdict == "unknown":
+        reason = (v4.get("unknown_reasons") or v4.get("reasons") or ["the evidence is inconclusive"])[0]
+        S.append(f"CrowbarAF could not decide and reports unknown ({defang_text(str(reason))}).")
+    elif verdict == "no_evidence":
+        S.append("No evidence of malicious behaviour was found. This is not a 'clean' verdict: "
+                 "it only means the static tools saw nothing suspicious.")
+    elif not v4:
+        S.append("No pipeline verdict is available for this file.")
+
+    total = _as_int(cov.get("total") or counts.get("total_functions"))
+    if total:
+        analyzed = _as_int(cov.get("analyzed"))
+        line = (f"The LLM reviewed {analyzed} of {total} prioritized decompiled function(s) and "
+                f"flagged {_as_int(counts.get('suspicious_functions'))} as suspicious")
+        unknown = _as_int(counts.get("unknown_functions"))
+        if unknown:
+            line += f"; {unknown} stayed unknown"
+        fail_closed = _as_int(counts.get("fail_closed"))
+        if fail_closed:
+            line += f"; {fail_closed} were forced to unknown by fail-closed rules"
+        S.append(line + ".")
+
+    purpose = v4.get("purpose") or {}
+    if purpose.get("llm") and purpose.get("purpose"):
+        S.append("Apparent purpose according to the LLM (opinion, not evidence): "
+                 + defang_text(str(purpose["purpose"])).rstrip(".") + ".")
+
+    techniques: list[str] = []
+    for entry in caps.get("mitre_attack") or []:
+        name = _technique_name(entry)
+        if name and name not in techniques:
+            techniques.append(name)
+    rules = caps.get("matched_rules") or []
+    if rules:
+        line = f"capa matched {len(rules)} capability rule(s)"
+        if techniques:
+            line += "; ATT&CK techniques include " + ", ".join(techniques[:4])
+        S.append(line + ".")
+    if yara_count:
+        S.append(f"{yara_count} YARA rule(s) matched.")
+
+    blind: list[str] = []
+    if container.get("encrypted"):
+        blind.append("the encrypted payload inside the container")
+    if any(str(f.get("source") or "").lower() == "container"
+           and str(f.get("kind") or "").lower() == "partial_extraction" for f in findings):
+        blind.append("container members outside the partial extraction")
+    if v4.get("tool_failures"):
+        blind.append(f"output of {len(v4['tool_failures'])} failed tool run(s)")
+    try:
+        if float(cov.get("ratio")) < float(cov.get("min_required")):
+            blind.append("functions below the coverage minimum")
+    except (TypeError, ValueError):
+        pass
+    if blind:
+        S.append("Not visible to static analysis: " + "; ".join(blind) + ".")
+    actions = v4.get("next_actions") or []
+    if actions:
+        S.append("Suggested next step: " + defang_text(str(actions[0])).rstrip(".") + ".")
+    return " ".join(S)
 
 
 def _evidence_row(signal: str, strength: str, finding: dict, member: str = "") -> dict:
@@ -378,6 +493,7 @@ def build(state: dict, trace: dict | None = None) -> dict:
             "unknown_reasons": [defang_text(x) for x in (v4.get("unknown_reasons") or [])],
             "next_actions": [defang_text(x) for x in (v4.get("next_actions") or [])],
         },
+        "overview": _overview(state, v4, container, len(yara)),
         "analyst_summary": _analyst_summary(v4, state_v, c2_review, findings, container),
         "verdict_evidence": _verdict_evidence(v4, member_by_id),
         "container": container,
@@ -416,14 +532,18 @@ def build(state: dict, trace: dict | None = None) -> dict:
             "ai_file_level": sum(1 for c in (ai["claims"] if ai else []) if c.get("status") == "file_level"),
         },
         "ai": ai,
-        "limitations": _limitations(level, bool(deterministic), ai),
+        "limitations": _limitations(level, bool(deterministic), ai, bool(v4)),
     }
 
 
-def _limitations(level: str, deterministic: bool, ai: dict | None) -> list[str]:
+def _limitations(level: str, deterministic: bool, ai: dict | None,
+                 has_verdict: bool = False) -> list[str]:
     out = ["Static analysis only; the sample was not executed.",
            "Decompiled code may be inaccurate; identifiers may be placeholders."]
-    if not deterministic:
+    if has_verdict and not deterministic:
+        out.append("No strong deterministic finding (YARA, high-confidence IoC or C2): the verdict "
+                   "rests on medium-strength signals and the LLM.")
+    elif not deterministic:
         out.append("No deterministic tool output -> verdict is unknown.")
     if ai and ai.get("claims"):
         n = sum(1 for c in ai["claims"] if c.get("status") == "unverified")
@@ -453,8 +573,10 @@ def render_markdown(rep: dict) -> str:
         f"- **SHA-256:** `{ident['sha256']}`",
         f"- **DIE:** {ident['file_type']} / {ident['arch']}  |  **Packer:** {ident['packer']}  |  **Route:** {ident['route']}",
         "",
-        "## Analyst summary",
     ]
+    if rep.get("overview"):
+        L += ["## Overview", "", rep["overview"], ""]
+    L.append("## Analyst summary")
     if analyst.get("verdict") or v.get("state"):
         L.append(f"- **State:** `{analyst.get('verdict') or v['state']}`")
     L.append(f"- **Level:** `{v['level']}` — {v['note']}")
@@ -618,6 +740,9 @@ def render_html(rep: dict) -> str:
         parts.append(f'<div><span class="label">{_esc(label)}</span><code>{_esc(ident.get(key, ""))}</code></div>')
     parts.append("</div></section>")
 
+    if rep.get("overview"):
+        parts.append('<section class="card"><h2>Overview</h2>'
+                     f'<p>{_esc(rep["overview"])}</p></section>')
     state = analyst.get("verdict") or v.get("state") or ""
     parts.append('<section class="card"><h2>Analyst summary</h2>')
     parts.append(f'<p><span class="badge" style="background:{color}">{_esc(level)}</span> '

@@ -43,7 +43,7 @@ def test_extract_static_strings_missing_file_is_empty(tmp_path):
 
 
 def test_floss_failure_falls_back_to_static_iocs(tmp_path, monkeypatch):
-    monkeypatch.setattr(cf.subprocess, "run", _failing_floss)
+    monkeypatch.setattr(cf, "run_process_group", _failing_floss)
     data = b"\x7fELF" + b"\x00" * 16 + b"http://203.0.113.7/gate.php\x00just some text\x00"
     iocs, hints = cf.run_floss_with_hints(_blob(tmp_path, data))
     assert iocs == ["http://203.0.113.7/gate.php"]  # IoC filter drops plain text
@@ -54,7 +54,7 @@ def test_floss_timeout_falls_back_to_static_iocs(tmp_path, monkeypatch):
     def timeout(*_a, **_k):
         raise subprocess.TimeoutExpired(cmd="floss", timeout=1)
 
-    monkeypatch.setattr(cf.subprocess, "run", timeout)
+    monkeypatch.setattr(cf, "run_process_group", timeout)
     data = b"\x00" * 8 + b"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\x00"
     iocs, _ = cf.run_floss_with_hints(_blob(tmp_path, data, "big.exe"))
     assert iocs == ["HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"]
@@ -64,7 +64,7 @@ def test_floss_success_does_not_use_fallback(tmp_path, monkeypatch):
     def ok(*_a, **_k):
         return subprocess.CompletedProcess(args=["floss"], returncode=0, stdout='{"strings": {}}', stderr="")
 
-    monkeypatch.setattr(cf.subprocess, "run", ok)
+    monkeypatch.setattr(cf, "run_process_group", ok)
     monkeypatch.setattr(cf, "extract_static_strings", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError))
     data = b"http://203.0.113.7/should-not-appear"
     assert cf.run_floss_with_hints(_blob(tmp_path, data)) == ([], [])

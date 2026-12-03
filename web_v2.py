@@ -169,7 +169,7 @@ def _build_client(fields: dict[str, Any]) -> LLMClient:
         base_url=base_url,
         api_key=os.getenv("CROWBAR_LLM_API_KEY"),
         num_ctx=int(fields.get("num_ctx") or os.getenv("CROWBAR_LLM_NUM_CTX", "32768")),
-        num_predict=int(fields.get("num_predict") or os.getenv("CROWBAR_LLM_NUM_PREDICT", "1200")),
+        num_predict=int(fields.get("num_predict") or os.getenv("CROWBAR_LLM_NUM_PREDICT", "4000")),
         user_agent=os.getenv("CROWBAR_LLM_USER_AGENT", "crowbaraf/0.1"),
         session_id=os.getenv("CROWBAR_LLM_SESSION_ID") or None,
     )
@@ -326,7 +326,7 @@ def host_analyze_upload(
     model: str = Form(""),
     base_url: str = Form(""),
     num_ctx: int = Form(32768),
-    num_predict: int = Form(1200),
+    num_predict: int = Form(4000),
     budget_tokens: int = Form(6000),
     max_workers: int = Form(1),
     min_priority: int = Form(0),

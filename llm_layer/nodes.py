@@ -12,6 +12,7 @@ from .c2_triage import (collect_c2_candidates, deterministic_review, sort_review
                         triage_c2_candidates)
 from .factory import from_env
 from .pipeline import analyze
+from .purpose import vote_purpose
 from .types import Finding, FunctionInfo
 from .verdict import GHIDRA_FIRST_ACTION, SCRIPT_INCONCLUSIVE_REASON, compute_verdict
 
@@ -21,6 +22,12 @@ logger = logging.getLogger(__name__)
 def _c2_triage_enabled() -> bool:
     """Advisory C2 triage is on by default; CROWBAR_LLM_C2_TRIAGE=0 disables it."""
     return os.getenv("CROWBAR_LLM_C2_TRIAGE", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _purpose_enabled() -> bool:
+    """Whole-program purpose assessment is on by default; CROWBAR_LLM_PURPOSE=0 disables it."""
+    return os.getenv("CROWBAR_LLM_PURPOSE", "1").strip().lower() not in (
         "0", "false", "no", "off")
 
 
@@ -179,10 +186,24 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
         not functions or all(f.is_library for f in functions))
     two_signal = os.getenv("CROWBAR_TWO_SIGNAL_MALICIOUS", "1").strip().lower() \
         not in ("0", "false", "no", "off")
+    # Only needed when a function looks suspicious: it can explain that signal, nothing else.
+    purpose = None
+    if _purpose_enabled() and any(s.suspicious for s in result.summaries.values()):
+        caps = capabilities.get("matched_rules") if isinstance(capabilities, dict) else None
+        purpose = vote_purpose(
+            functions, result.summaries, findings, client,
+            file_type=getattr(getattr(state, "sample", None), "file_type", "") or "",
+            capa_rules=[str(r) for r in caps or []],
+            votes=int(os.getenv("CROWBAR_LLM_PURPOSE_VOTES", "3")))
     verdict = compute_verdict(all_functions, findings, result.summaries,
                               packed=packed, analysis_failures=result.failures,
                               tool_failures=tool_failures,
-                              require_two_signals=two_signal)
+                              require_two_signals=two_signal, purpose=purpose)
+    if purpose is not None:
+        verdict["purpose"] = purpose
+    truncated = getattr(client, "truncated_calls", 0)
+    if isinstance(truncated, int) and truncated:
+        verdict["llm_truncated_calls"] = truncated
     # Advisory only: the labels are reported, never fed back into the verdict.
     verdict["c2_review"] = _c2_review(findings, all_functions, client)
     return {"source_code": updated, "intent_analysis": intent, "verdict": verdict}

@@ -254,30 +254,89 @@ def test_extract_refuses_encrypted_without_extracting(monkeypatch, tmp_path):
     assert fake.extract_calls == []
 
 
-def test_extract_refuses_when_size_limit_exceeded(monkeypatch, tmp_path):
+def _list_file_names(cmd: list[str]) -> list[str]:
+    list_arg = [arg for arg in cmd if arg.startswith("@")]
+    assert len(list_arg) == 1
+    with open(list_arg[0][1:], encoding="utf-8") as fh:
+        return fh.read().splitlines()
+
+
+def test_over_size_limit_extracts_only_entries_that_fit(monkeypatch, tmp_path):
     monkeypatch.setattr(container, "MAX_TOTAL_BYTES", 1000)
-    fake = FakeSevenZip()
+    seen: dict = {}
+    fake = FakeSevenZip(extractor=lambda cmd: seen.setdefault("names", _list_file_names(cmd)))
     monkeypatch.setattr(container, "_run_tool", fake)
-    listing = _listing("nsis", _entry("big.bin", 2000))
+    listing = _listing("nsis", _entry("big.bin", 2000), _entry("app.exe", 600), _entry("readme.txt", 10))
+    notes: list[str] = []
 
-    members, errors = container.extract_container(str(tmp_path / "big.exe"), str(tmp_path / "out"), listing)
+    _members, errors = container.extract_container(
+        str(tmp_path / "big.exe"), str(tmp_path / "out"), listing, notes=notes)
 
-    assert members == []
-    assert any("size" in error for error in errors)
-    assert fake.extract_calls == []
+    assert errors == []
+    assert seen["names"] == ["readme.txt", "app.exe"]  # big.bin alone exceeds the byte budget
+    assert notes and "partial extraction: 2 of 3 entries" in notes[0]
 
 
-def test_extract_refuses_when_count_limit_exceeded(monkeypatch, tmp_path):
+def test_over_count_limit_extracts_a_subset_instead_of_nothing(monkeypatch, tmp_path):
     monkeypatch.setattr(container, "MAX_MEMBERS", 2)
+    monkeypatch.setattr(container, "LARGE_DATA_SLOTS", 1)
+    seen: dict = {}
+    fake = FakeSevenZip(extractor=lambda cmd: seen.setdefault("cmd", cmd))
+    monkeypatch.setattr(container, "_run_tool", fake)
+    entries = [_entry(f"pad/{i}.txt", 1) for i in range(50)]
+    entries += [_entry("payload.dat", 900), _entry("tool.exe", 5), _entry("docs", folder=True)]
+    notes: list[str] = []
+
+    _members, errors = container.extract_container(
+        str(tmp_path / "many.zip"), str(tmp_path / "out"), _listing("zip", *entries), notes=notes)
+
+    assert errors == []
+    cmd = seen["cmd"]
+    assert "-spd" in cmd  # wildcard matching disabled for archive-supplied names
+    assert cmd[-2] == str(tmp_path / "many.zip") and cmd[-1].startswith("@")
+    assert _list_file_names(cmd) == ["payload.dat", "tool.exe"]
+    assert "partial extraction: 2 of 52 entries" in notes[0]
+
+
+def test_under_the_limits_extracts_everything_without_a_list(monkeypatch, tmp_path):
     fake = FakeSevenZip()
     monkeypatch.setattr(container, "_run_tool", fake)
-    listing = _listing("zip", _entry("a.exe", 1), _entry("b.exe", 1), _entry("c.exe", 1))
+    notes: list[str] = []
+    container.extract_container(str(tmp_path / "s.zip"), str(tmp_path / "out"),
+                                _listing("zip", _entry("a.exe", 1)), notes=notes)
+    assert notes == []
+    assert not any(arg.startswith("@") for arg in fake.extract_calls[0])
 
-    members, errors = container.extract_container(str(tmp_path / "many.zip"), str(tmp_path / "out"), listing)
 
-    assert members == []
-    assert any("too many entries" in error for error in errors)
-    assert fake.extract_calls == []
+def test_select_entries_orders_large_data_then_executables_then_scripts():
+    entries = [
+        _entry("a.txt", 50), _entry("blob.dat", 9000), _entry("run.ps1", 70),
+        _entry("app.exe", 10), _entry("lib.dll", 400), _entry("noext", 30), _entry("dir", folder=True),
+    ]
+    names = [e["path"] for e in container.select_entries(entries, max_files=10, max_bytes=10**9)]
+    # Two largest "other" entries first (LARGE_DATA_SLOTS), then executables by size, then scripts.
+    assert names == ["blob.dat", "a.txt", "lib.dll", "noext", "app.exe", "run.ps1"]
+
+
+def test_select_entries_respects_count_and_byte_limits():
+    entries = [_entry(f"m{i}.exe", 100) for i in range(10)]
+    assert len(container.select_entries(entries, max_files=3, max_bytes=10**9)) == 3
+    assert len(container.select_entries(entries, max_files=10, max_bytes=250)) == 2
+
+
+def test_select_entries_skips_names_with_control_characters():
+    entries = [_entry("evil\nother.exe", 10), _entry("ok.exe", 10)]
+    assert [e["path"] for e in container.select_entries(entries, 10, 10**9)] == ["ok.exe"]
+
+
+def test_no_entry_fits_is_an_error_without_extraction(monkeypatch, tmp_path):
+    monkeypatch.setattr(container, "MAX_TOTAL_BYTES", 10)
+    fake = FakeSevenZip()
+    monkeypatch.setattr(container, "_run_tool", fake)
+    members, errors = container.extract_container(
+        str(tmp_path / "x.zip"), str(tmp_path / "out"), _listing("zip", _entry("huge.exe", 99)), notes=[])
+    assert members == [] and fake.extract_calls == []
+    assert any("no entry fits" in e for e in errors)
 
 
 def test_extract_refuses_pe_listing(monkeypatch, tmp_path):
@@ -459,3 +518,59 @@ def test_shannon_entropy_zero_bytes_and_random(tmp_path):
     assert container.shannon_entropy(str(zeros)) == 0.0
     assert container.shannon_entropy(str(random_file)) > 7.5
     assert container.shannon_entropy(str(tmp_path / "missing.bin")) == 0.0
+
+
+# Real 7-Zip 26 layout for an NSIS installer: one header block per nesting level, outermost
+# (the PE stub) first. Only the innermost Type says what 7-Zip lists and extracts.
+NESTED_NSIS_LISTING = """7-Zip 26.01 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-04-27
+
+Listing archive: setup.exe
+
+--
+Path = setup.exe
+Type = PE
+Physical Size = 7048536
+File Alignment = 512
+{
+FileVersion: 1.0.0.0
+ProductName: Example App
+Data Directories: 16
+{
+index=1 name=IMPORT VA=0x84FC Size=160
+}
+}
+----
+Path = [0]
+Size = 6845800
+Packed Size = 6845800
+--
+Path = [0]
+Type = Nsis
+Physical Size = 6845794
+Method = LZMA:23
+Solid = +
+SubType = NSIS-3 Unicode
+
+----------
+Path = app.exe
+Size = 120000
+Packed Size = 
+Modified = 2026-11-11 20:08:34
+Attributes = A
+
+Path = $PLUGINSDIR\\nsExec.dll
+Size = 7168
+Packed Size = 
+Attributes = A
+
+"""
+
+
+def test_nested_nsis_listing_uses_innermost_type(monkeypatch, tmp_path):
+    monkeypatch.setattr(container, "_run_tool", FakeSevenZip(NESTED_NSIS_LISTING))
+
+    listing = container.list_container(str(tmp_path / "setup.exe"))
+
+    assert listing.archive_type == "nsis"
+    assert [entry["path"] for entry in listing.entries] == ["app.exe", "$PLUGINSDIR\\nsExec.dll"]
+    assert container.is_container(listing) is True
