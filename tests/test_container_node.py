@@ -59,7 +59,7 @@ def _spec(
 def _extractor(specs: list[dict], errors: list[str] | None = None, dest_calls: list[str] | None = None):
     """Fake ``extract_container``: writes ``specs`` into ``dest_dir`` and returns Members."""
 
-    def fake_extract(file_path: str, dest_dir: str, listing: ContainerListing):
+    def fake_extract(file_path: str, dest_dir: str, listing: ContainerListing, notes=None):
         if dest_calls is not None:
             dest_calls.append(dest_dir)
         os.makedirs(dest_dir, exist_ok=True)
@@ -470,3 +470,29 @@ def test_same_finding_in_two_members_is_kept_per_member() -> None:
     assert compute_finding_id(plain) == compute_finding_id(
         Finding(source="yara", kind="rule", value="Evil", member="")
     )
+
+
+def test_partial_extraction_is_a_note_finding_not_a_tool_error(tmp_path, monkeypatch):
+    path = tmp_path / "big-installer.exe"
+    path.write_bytes(b"MZ installer")
+    tools = FakeTools()
+    inner = _extractor([_spec("app.exe", b"MZ app", "pe", entropy=6.0)])
+
+    def extract_with_note(file_path, dest_dir, listing, notes=None):
+        notes.append("partial extraction: 1 of 900 entries")
+        return inner(file_path, dest_dir, listing, notes)
+
+    tools.install(monkeypatch, extract_with_note)
+    monkeypatch.setattr(nodes, "list_container", lambda file_path: _listing())
+
+    out = nodes.container_node(_state(path))
+
+    notes = [f for f in out["findings"] if f.source == "container" and f.kind == "partial_extraction"]
+    assert len(notes) == 1 and notes[0].confidence == 0.0
+    assert not any("partial" in e for e in out.get("tool_errors", []))
+
+    rep_state = _report_state()
+    rep_state["findings"].append(notes[0].model_dump())
+    review = report.build(rep_state)["analyst_summary"]["review_first"]
+    assert any("Container only partially extracted (partial extraction: 1 of 900 entries)" in line
+               for line in review)

@@ -89,6 +89,7 @@ from analyzers.capa_floss import (
 )
 from analyzers.common import _unique
 from analyzers.container import (
+    PARTIAL_EXTRACTION_KIND,
     Member,
     encrypted_blobs,
     extract_container,
@@ -615,8 +616,9 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
     out["container_members"] = []
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+        extract_notes: list[str] = []
         members, extract_errors = extract_container(
-            state.file_path, os.path.join(tmpdir, "members"), listing
+            state.file_path, os.path.join(tmpdir, "members"), listing, notes=extract_notes
         )
         errors.extend(extract_errors)
 
@@ -700,6 +702,11 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
             )
             for m in encrypted
         ]
+        # Partial extraction (archive over the limits) is a scope note, not a tool failure.
+        encrypted_findings.extend(
+            Finding(source="container", kind=PARTIAL_EXTRACTION_KIND, value=note, confidence=0.0)
+            for note in extract_notes
+        )
         member_findings.extend(finalize_findings(encrypted_findings, state.file_path))
 
         out["source_code"] = [*state.source_code, *member_functions]

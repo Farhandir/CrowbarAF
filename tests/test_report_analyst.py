@@ -214,3 +214,65 @@ def test_markdown_section_order():
     positions = [md.index(h) for h in headings]
     assert positions == sorted(positions)
     assert positions[0] < md.index("### YARA")
+
+
+def test_overview_paragraph_for_url_dependent_verdict():
+    rep = report.build(_state(verdict=_url_dependent_verdict()))
+    text = rep["overview"]
+    assert text.startswith("The file is an ELF sample (x86-64).")
+    assert "needs_review" in text and "(capa, url)" in text
+    assert "reviewed 5 of 5" in text
+    assert "Suggested next step: confirm whether the domain URL is a C2 endpoint." in text
+    assert "container" not in text and "Not visible" not in text
+
+
+def test_overview_reports_container_blind_spots_and_techniques():
+    verdict = _url_dependent_verdict()
+    verdict["verdict"] = "malicious"
+    verdict["coverage"]["ratio"] = 0.5
+    verdict["tool_failures"] = ["capa: timeout"]
+    verdict["next_actions"] = []
+    st = _state(verdict=verdict, findings=[
+        {"source": "container", "kind": "encrypted_payload", "value": "blob.bin (encrypted)",
+         "member": "blob.bin"},
+        {"source": "container", "kind": "partial_extraction", "value": "partial extraction: 5 of 300"},
+        {"source": "yara", "kind": "rule", "value": "Some_Rule"},
+    ])
+    st["container_members"] = [{"name": "a.exe", "kind": "pe", "analyzed": True},
+                               {"name": "blob.bin", "kind": "data", "analyzed": False}]
+    st["capabilities"] = {"matched_rules": ["r1", "r2"],
+                          "mitre_attack": ["T1083 - File and Directory Discovery (Discovery)",
+                                           "T1083 - File and Directory Discovery (Discovery)"]}
+    text = report.build(st)["overview"]
+    assert "container with 2 extracted member(s): 1 executable(s), 1 analyzed, 1 encrypted" in text
+    assert "classifies it as malicious" in text
+    assert "capa matched 2 capability rule(s); ATT&CK techniques include File and Directory Discovery." in text
+    assert "1 YARA rule(s) matched." in text
+    for part in ("encrypted payload", "partial extraction", "1 failed tool run(s)", "coverage minimum"):
+        assert part in text
+    assert "Suggested next step" not in text
+
+
+def test_overview_no_evidence_is_not_clean_and_is_rendered():
+    verdict = _url_dependent_verdict()
+    verdict["verdict"] = "no_evidence"
+    rep = report.build(_state(verdict=verdict))
+    assert "not a 'clean' verdict" in rep["overview"]
+    md = report.render_markdown(rep)
+    assert md.index("## Overview") < md.index("## Analyst summary")
+    assert "<h2>Overview</h2>" in report.render_html(rep)
+    assert json.loads(report.render_json(rep))["overview"] == rep["overview"]
+
+
+def test_overview_without_verdict():
+    assert "No pipeline verdict is available" in report.build(_state())["overview"]
+
+
+def test_limitations_do_not_claim_unknown_when_verdict_exists():
+    verdict = _url_dependent_verdict()
+    verdict["verdict"] = "malicious"
+    verdict["critical_findings"] = []
+    lims = report.build(_state(verdict=verdict))["limitations"]
+    assert not any("verdict is unknown" in x for x in lims)
+    assert any("medium-strength signals and the LLM" in x for x in lims)
+    assert any("verdict is unknown" in x for x in report.build(_state())["limitations"])
