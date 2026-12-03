@@ -317,14 +317,25 @@ def linked_critical_ids(findings: list[Finding], functions: list[FunctionInfo]) 
     return frozenset(ids)
 
 
+def _only_domain_urls(f: Finding) -> bool:
+    """A C2-source string whose only tokens are domain-name URLs (no IP, not even a private one)."""
+    tokens = c2_like_tokens(f.value or "")
+    return ((f.source or "").lower() in C2_SOURCES and bool(tokens)
+            and not any(token_has_ip_host(t) for t in tokens))
+
+
 def _relevant_to(f: Finding, fn: FunctionInfo, linked: frozenset[str] | None) -> bool:
     if f.address:
         return f.address == fn.offset
     # S13: an address-less finding that is tied to some functions applies only to them;
     # one that cannot be tied to any function stays global (fail-closed for all).
     # Revisit if a sample hides its use of an IoC (e.g. through a decoded pointer).
-    if linked is None or finding_id(f) not in linked:
+    if linked is None:
         return True
+    if finding_id(f) not in linked:
+        # A domain URL that no function uses (license text, embedded docs) is file-level evidence only:
+        # it keeps the file at needs_review but does not distrust every function. IPs/YARA stay global.
+        return not _only_domain_urls(f)
     from .context import finding_matches_function
 
     return finding_matches_function(f, fn)

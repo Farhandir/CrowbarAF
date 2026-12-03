@@ -183,6 +183,9 @@ class AgentState(BaseModel):
         description="Real non-library function count of the program (0 = unknown).",
     )
 
+    # Author-chosen names -> neutral names, per container member ("" = main file). Hidden from the LLM.
+    author_symbols: dict[str, dict[str, str]] = Field(default_factory=dict)
+
     # Intermediate outputs produced by the AI agents
     iocs: dict[str, list[str]] = Field(default_factory=dict)  # ioc_extractor_node
     intent_analysis: str = ""  # ai_reverser_agent

@@ -62,6 +62,7 @@ AUTO_ALL_CAP = int(os.environ.get("CROWBAR_AUTO_ALL_CAP", "300"))
 AUTO_TOP_N = int(os.environ.get("CROWBAR_AUTO_TOP_N", "300"))
 MAX_STUBS = 500  # upper bound on callee records without c_code
 MAX_SYSCALL_STUB_RECORDS = 500  # upper bound on extra syscall-stub records appended to the output
+MAX_AUTHOR_SYMBOLS = 20000  # names hidden from the LLM (functions and globals)
 MAX_STRING_REF_FUNCTIONS = 3000  # upper bound on functions scanned for string references
 MIN_CONTEXT_FUNCTION_BYTES = 32  # smallest priority-0 function worth a free decompile slot
 MAX_CONTEXT_DEPTH_BONUS = 8
@@ -1192,6 +1193,41 @@ def fill_string_refs(records):
         record["string_refs"] = count_string_refs(record["_func"])
 
 
+def author_symbols(records):
+    """Names the sample author chose: ``{name: "FUN_<addr>" | "DAT_<addr>"}`` (functions and globals).
+
+    Imported API names are excluded. Used to hide names from the LLM; any error gives a partial map.
+    """
+    out = {}
+    try:
+        currentProgram  # noqa: B018, F821 (injected by Ghidra, not always a module global)
+    except NameError:
+        return out  # outside Ghidra (unit tests)
+    try:
+        table = currentProgram.getSymbolTable()  # noqa: F821 (Ghidra)
+        external = set(str(s.getName()) for s in table.getExternalSymbols())
+        for symbol in table.getDefinedSymbols():
+            if len(out) >= MAX_AUTHOR_SYMBOLS:
+                break
+            name = str(symbol.getName())
+            address = symbol.getAddress()
+            if (name in external or symbol.isExternal() or not address.isMemoryAddress()
+                    or str(symbol.getSource()) not in ("IMPORTED", "USER_DEFINED")
+                    or str(symbol.getSymbolType()) != "Label"):
+                continue
+            out[name] = "DAT_%08x" % address.getOffset()
+        for record in records:
+            name = str(record.get("name") or "")
+            # Names Ghidra recognized itself (function ID, syscall stubs) are evidence, not claims.
+            source = str(record["_func"].getSymbol().getSource())
+            if (source in ("IMPORTED", "USER_DEFINED") and not record.get("is_library")
+                    and name not in external and len(out) < MAX_AUTHOR_SYMBOLS):
+                out[name] = "FUN_%08x" % int(str(record["offset"]), 16)
+    except Exception as exc:
+        printerr("[export_functions] failed to collect author symbols: " + str(exc))  # noqa: F821
+    return out
+
+
 def write_program_functions_meta(out_json_path, records):
     """Writes ``<out_json_path>.meta.json`` with the real (non-library) function count.
 
@@ -1199,8 +1235,12 @@ def write_program_functions_meta(out_json_path, records):
     """
     try:
         count = sum(1 for record in records if not record.get("is_library"))
+        meta = {"program_functions": count}
+        symbols = author_symbols(records)
+        if symbols:
+            meta["author_symbols"] = symbols
         with open(out_json_path + ".meta.json", "w", encoding="utf-8") as fh:
-            json.dump({"program_functions": count}, fh, ensure_ascii=True)
+            json.dump(meta, fh, ensure_ascii=True)
     except Exception as exc:
         printerr("[export_functions] failed to write meta file: " + str(exc))  # noqa: F821
 

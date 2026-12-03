@@ -512,6 +512,8 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
         out: dict[str, Any] = {"source_code": result, "route_flag": "native"}
         if stats.get("program_functions", 0) > 0:
             out["program_functions"] = stats["program_functions"]
+        if stats.get("author_symbols"):
+            out["author_symbols"] = {"": stats["author_symbols"]}
         new_findings = _syscall_findings(result)
         if new_findings:
             out["findings"] = merge_findings(state.findings, new_findings)
@@ -537,6 +539,8 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
     out = {"source_code": result}
     if stats.get("program_functions", 0) > 0:
         out["program_functions"] = stats["program_functions"]
+    if stats.get("author_symbols"):
+        out["author_symbols"] = {"": stats["author_symbols"]}
     new_findings = _syscall_findings(result)
     if new_findings:
         out["findings"] = merge_findings(state.findings, new_findings)
@@ -640,6 +644,7 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
         member_findings: list[Finding] = []
         member_functions: list[DecompiledFunction] = []
         member_program_functions = 0
+        author_symbols = dict(state.author_symbols)
 
         # YARA runs on every executable member, including those beyond the analysis cap.
         for member in members:
@@ -688,6 +693,8 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
                 stats=stats,
             )
             member_program_functions += int(stats.get("program_functions", 0) or 0)
+            if stats.get("author_symbols"):
+                author_symbols[member.name] = stats["author_symbols"]
             functions = _attribute_member_functions(functions, member.name)
 
             # Hints stay member-local; attribution (member name on every finding/address)
@@ -738,6 +745,8 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
             }
             for member in members
         ]
+        if author_symbols:
+            out["author_symbols"] = author_symbols
         total_program_functions = (state.program_functions or 0) + member_program_functions
         if total_program_functions > 0:
             out["program_functions"] = total_program_functions
