@@ -51,7 +51,8 @@ CROWBAR_LLM_PROVIDER=vllm CROWBAR_LLM_BASE_URL=http://HOST:8000 CROWBAR_LLM_MODE
 CROWBAR_LLM_PROVIDER=openai CROWBAR_LLM_BASE_URL=https://api... \
 CROWBAR_LLM_API_KEY=... CROWBAR_LLM_MODEL=...
 ```
-Diğer: `CROWBAR_LLM_NUM_CTX` (varsayılan 32768), `CROWBAR_LLM_NUM_PREDICT` (1200).
+Diğer: `CROWBAR_LLM_NUM_CTX` (varsayılan 32768), `CROWBAR_LLM_NUM_PREDICT` (4000; akıl yürütme token'ları da
+bu sınıra dahildir), `CROWBAR_LLM_PURPOSE` (1; dosya düzeyinde amaç değerlendirmesi, 0 = kapalı).
 Eski değişkenler de okunur: `CROWBAR_OLLAMA_MODEL`, `OLLAMA_BASE_URL`.
 
 ## Kullanım

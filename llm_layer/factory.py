@@ -12,7 +12,7 @@ def from_env() -> LLMClient:
     base_url = os.getenv("CROWBAR_LLM_BASE_URL") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     api_key = os.getenv("CROWBAR_LLM_API_KEY")
     num_ctx = int(os.getenv("CROWBAR_LLM_NUM_CTX", "32768"))
-    num_predict = int(os.getenv("CROWBAR_LLM_NUM_PREDICT", "1200"))
+    num_predict = int(os.getenv("CROWBAR_LLM_NUM_PREDICT", "4000"))
     user_agent = os.getenv("CROWBAR_LLM_USER_AGENT", "crowbaraf/0.1")
     session_id = os.getenv("CROWBAR_LLM_SESSION_ID") or None
     max_retries = int(os.getenv("CROWBAR_LLM_MAX_RETRIES", "5"))

@@ -6,11 +6,14 @@ and optionally an API all use the same code.
 from __future__ import annotations
 
 import json
+import logging
 import random
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 # Transient HTTP errors worth retrying (rate limit, gateway/overload).
 RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
@@ -55,7 +58,7 @@ class LLMClient:
         base_url: str = "http://localhost:11434",
         api_key: str | None = None,
         num_ctx: int = 32768,
-        num_predict: int = 1200,
+        num_predict: int = 4000,
         timeout: int = 1200,
         user_agent: str = "crowbaraf/0.1",
         session_id: str | None = None,
@@ -78,13 +81,20 @@ class LLMClient:
         self.session_id = session_id
         # None = unknown; True/False after the first attempt.
         self.json_mode_supported = json_mode_supported
+        # Answers cut at the output limit (reasoning tokens count toward it).
+        self.truncated_calls = 0
 
     # --- shared ---
     def chat(self, messages: list[dict], json_mode: bool = True, temperature: float = 0.0,
              max_tokens: int | None = None) -> LLMResult:
         if self.provider == "ollama":
-            return self._ollama(messages, json_mode, temperature, max_tokens)
-        return self._openai(messages, json_mode, temperature, max_tokens)
+            result = self._ollama(messages, json_mode, temperature, max_tokens)
+        else:
+            result = self._openai(messages, json_mode, temperature, max_tokens)
+        if result.finish_reason == "length":
+            self.truncated_calls += 1
+            logger.warning("LLM answer truncated at max_tokens=%s", max_tokens or self.num_predict)
+        return result
 
     # --- Ollama /api/chat ---
     def _ollama(self, messages, json_mode, temperature, max_tokens=None) -> LLMResult:

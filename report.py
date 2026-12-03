@@ -141,6 +141,7 @@ def _analyst_summary(
     cov = v4.get("coverage") or {}
     url_like = _as_int(counts.get("url_like"))
     signals = [{"name": str(s), "strength": "strong" if str(s).lower() in STRONG_SIGNALS
+                and not (str(s).lower() == "llm" and counts.get("llm_explained"))
                 else "medium"} for s in (counts.get("signals") or [])]
     why = [defang_text(str(x)) for x in
            (v4.get("reasons") or v4.get("unknown_reasons") or [])]
@@ -182,6 +183,9 @@ def _analyst_summary(
                 not_analyzed = _as_int(cov.get("total")) - _as_int(cov.get("analyzed"))
             review_first.append(f"Coverage {ratio:.0%} is below {min_required:.0%}: "
                                 f"{_as_int(not_analyzed)} function(s) not analyzed.")
+        for item in ((v4.get("purpose") or {}).get("unexplained") or [])[:5]:
+            review_first.append(f"Not explained by the program's purpose (LLM): {item.get('offset')} "
+                                + defang_text(str(item.get("behavior") or "")))
         review_first += [defang_text(str(x)) for x in (v4.get("next_actions") or [])]
 
     blobs = [f for f in (findings or [])
@@ -219,7 +223,7 @@ def _technique_name(entry) -> str:
 
 
 def _overview(state: dict, v4: dict, container: dict, yara_count: int) -> str:
-    """Deterministic narrative paragraph summarizing the whole file (no LLM involved)."""
+    """Deterministic narrative paragraph summarizing the whole file (template, no LLM call)."""
     sample = state.get("sample", {}) or {}
     caps = state.get("capabilities", {}) or {}
     findings = state.get("findings", []) or []
@@ -274,6 +278,11 @@ def _overview(state: dict, v4: dict, container: dict, yara_count: int) -> str:
         if fail_closed:
             line += f"; {fail_closed} were forced to unknown by fail-closed rules"
         S.append(line + ".")
+
+    purpose = v4.get("purpose") or {}
+    if purpose.get("llm") and purpose.get("purpose"):
+        S.append("Apparent purpose according to the LLM (opinion, not evidence): "
+                 + defang_text(str(purpose["purpose"])).rstrip(".") + ".")
 
     techniques: list[str] = []
     for entry in caps.get("mitre_attack") or []:
