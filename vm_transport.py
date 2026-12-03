@@ -104,6 +104,11 @@ class GuestControlTransport:
             ])
 
     def copyfrom(self, guest: str, local: str) -> None:
+        # VBoxManage does not truncate an existing file: a shorter state would keep the old tail.
+        try:
+            os.unlink(local)
+        except FileNotFoundError:
+            pass
         with self._auth() as auth:
             self._vbox(["copyfrom", *auth, guest, local])
 

@@ -109,20 +109,44 @@ def analyze(
         snapshot = dict(result.summaries)  # functions at the same level must not affect each other
 
         if batch_size > 1:
-            for start in range(0, len(tasks), batch_size):
-                chunk = tasks[start:start + batch_size]
+            chunks = [tasks[start:start + batch_size]
+                      for start in range(0, len(tasks), batch_size)]
+
+            def run_batch(chunk: list[str]):
                 group = [by_offset[o] for o in chunk]
+                notes: dict[str, list[str]] = {}
+                for fn in group:
+                    notes[fn.offset] = [
+                        snapshot[c].note() for c in fn.callees
+                        if c in snapshot and not snapshot[c].analysis_failed
+                    ]
                 t0 = time.monotonic()
                 try:
                     summaries, res, stats = summarize_batch(
-                        client, group, findings, budget_tokens, max_retries)
+                        client, group, findings, budget_tokens, max_retries,
+                        callee_notes=notes)
                 except Exception as exc:  # noqa: BLE001
-                    result.failures.extend(f"{o}: {type(exc).__name__}: {exc}" for o in chunk)
+                    return (chunk, None, None, {}, time.monotonic() - t0,
+                            f"{type(exc).__name__}: {exc}")
+                return (chunk, summaries, res, stats, time.monotonic() - t0, None)
+
+            if max_workers > 1 and len(chunks) > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                    futures = [ex.submit(run_batch, chunk) for chunk in chunks]
+                    # Collect in submission order so merging stays deterministic.
+                    batch_outcomes = [f.result() for f in futures]
+            else:
+                batch_outcomes = [run_batch(chunk) for chunk in chunks]
+
+            for chunk, summaries, res, stats, duration, error in batch_outcomes:
+                if error or summaries is None or res is None:
+                    result.failures.extend(f"{o}: {error}" for o in chunk)
                     for o in chunk:
                         result.summaries[o] = FunctionSummary(offset=o, summary="(could not be analyzed)",
                                                          analysis_failed=True)
-                    tracer.event("batch_error", offsets=chunk, error=f"{type(exc).__name__}: {exc}"[:200])
+                    tracer.event("batch_error", offsets=chunk, error=(error or "")[:200])
                     continue
+                group = [by_offset[o] for o in chunk]
                 result.calls += 1
                 result.total_prompt_tokens += (res.prompt_tokens or 0)
                 result.total_completion_tokens += (res.completion_tokens or 0)
@@ -132,7 +156,6 @@ def analyze(
                     result.billing_source = res.billing_source
                 if res.finish_reason == "length":
                     result.truncated_calls += 1
-                duration = time.monotonic() - t0
                 # Batch prompts have no individual child summaries; keep the
                 # same trace shape so coverage/claim reports stay correct.
                 per_fn_stats = {

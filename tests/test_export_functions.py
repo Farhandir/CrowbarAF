@@ -140,6 +140,158 @@ class TestPlanExport:
         assert len(stubs) == ef.MAX_STUBS
 
 
+class TestContextScore:
+    def test_formula(self) -> None:
+        record = _rec("0x1", size=100, callees=["0xa", "0xb"])
+        record["string_refs"] = 3
+        assert ef.context_score(record, 1) == 2 * 3 + 2 + (8 - 2)
+
+    def test_string_refs_cap_and_callee_cap(self) -> None:
+        record = _rec("0x1", callees=[f"0x{i}" for i in range(20)])
+        record["string_refs"] = 50
+        assert ef.context_score(record, None) == 2 * ef.MAX_CONTEXT_STRING_REFS + ef.MAX_CONTEXT_CALLEES
+
+    def test_missing_string_refs_and_unreachable_depth(self) -> None:
+        assert ef.context_score(_rec("0x1", callees=["0xa"]), None) == 1
+
+    def test_deep_or_negative_depth_has_no_bonus(self) -> None:
+        assert ef.context_score(_rec("0x1"), 4) == 0
+        assert ef.context_score(_rec("0x1"), None) == 0
+
+
+class TestEntryDepths:
+    def test_bfs_from_entry_and_entry_name(self) -> None:
+        records = [_rec("0xa", callees=["0xb"]), _rec("0xb", callees=["0xc"]),
+                   _rec("0xc"), _rec("0xd")]
+        records[0]["is_entry"] = True
+        records[3]["name"] = "main"
+        assert ef.entry_depths(records) == {"0xa": 0, "0xb": 1, "0xc": 2, "0xd": 0}
+
+    def test_cycle_is_safe(self) -> None:
+        records = [_rec("0xa", callees=["0xb"]), _rec("0xb", callees=["0xa", "0xc"]),
+                   _rec("0xc", callees=["0xb"])]
+        records[0]["name"] = "main"
+        assert ef.entry_depths(records) == {"0xa": 0, "0xb": 1, "0xc": 2}
+
+    def test_multiple_entries_keep_the_shortest_depth(self) -> None:
+        records = [_rec("0xa", callees=["0xb"]), _rec("0xb", callees=["0xc"]),
+                   _rec("0xc"), _rec("0xd", callees=["0xc"])]
+        records[0]["is_entry"] = True
+        records[3]["is_entry"] = True
+        assert ef.entry_depths(records)["0xc"] == 1
+
+    def test_no_entry_returns_empty(self) -> None:
+        assert ef.entry_depths([_rec("0xa", callees=["0xb"]), _rec("0xb")]) == {}
+
+
+class TestPlanExportFillsFreeSlots:
+    def test_all_mode_adds_eligible_priority_zero_functions(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "all")
+        records = [
+            _rec("0x1", priority=5, size=100),
+            _rec("0x2", priority=0, size=31),       # too small
+            _rec("0x3", priority=0, size=32),       # eligible
+            _rec("0x4", priority=0, size=100),      # eligible
+            _rec("0x5", priority=0, size=ef.LARGE_FUNCTION_BYTES),  # eligible
+            _rec("0x6", priority=0, size=ef.LARGE_FUNCTION_BYTES + 1),  # too large
+            _rec("0x7", priority=0, size=100, is_library=True),  # library
+        ]
+        chosen, _ = ef.plan_export(records)
+        assert {r["offset"] for r in chosen} == {"0x1", "0x3", "0x4", "0x5"}
+
+    def test_top_mode_does_not_fill(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "top")
+        records = [_rec("0x1", priority=5), _rec("0x2", size=100), _rec("0x3", size=200)]
+        chosen, _ = ef.plan_export(records)
+        assert [r["offset"] for r in chosen] == ["0x1"]
+
+    def test_scored_functions_are_never_displaced(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "auto")
+        monkeypatch.setattr(ef, "AUTO_ALL_CAP", 1)
+        monkeypatch.setattr(ef, "AUTO_TOP_N", 2)
+        records = [_rec("0x1", priority=5), _rec("0x2", priority=4),
+                   _rec("0x3", size=999)]
+        records[2]["string_refs"] = 8
+        chosen, _ = ef.plan_export(records)
+        assert {r["offset"] for r in chosen} == {"0x1", "0x2"}
+
+    def test_nothing_scored_auto_uses_context_ranking(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "auto")
+        monkeypatch.setattr(ef, "AUTO_ALL_CAP", 1)
+        monkeypatch.setattr(ef, "AUTO_TOP_N", 1)
+        records = [_rec("0x1", size=100), _rec("0x2", size=100)]
+        records[1]["string_refs"] = 4
+        chosen, _ = ef.plan_export(records)
+        assert [r["offset"] for r in chosen] == ["0x2"]
+
+    def test_entry_depth_breaks_the_tie(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "auto")
+        monkeypatch.setattr(ef, "AUTO_ALL_CAP", 1)
+        monkeypatch.setattr(ef, "AUTO_TOP_N", 2)
+        entry = _rec("0xe", size=100, callees=["0x2"])
+        entry["is_entry"] = True
+        records = [entry, _rec("0x2", size=100), _rec("0x3", size=100)]
+        chosen, _ = ef.plan_export(records)
+        assert [r["offset"] for r in chosen] == ["0xe", "0x2"]
+
+    def test_context_score_order_uses_size_then_offset(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "auto")
+        monkeypatch.setattr(ef, "AUTO_ALL_CAP", 1)
+        monkeypatch.setattr(ef, "AUTO_TOP_N", 2)
+        records = [_rec("0x2", size=100), _rec("0x1", size=100), _rec("0x3", size=300)]
+        chosen, _ = ef.plan_export(records)
+        assert [r["offset"] for r in chosen] == ["0x3", "0x1"]
+
+
+class TestFillStringRefs:
+    def _record(self, offset, priority=0, is_library=False):
+        record = _rec(offset, priority=priority, is_library=is_library)
+        record["_func"] = object()
+        return record
+
+    def test_sets_string_refs_for_priority_zero_candidates(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "all")
+        monkeypatch.setattr(ef, "count_string_refs", lambda func, cap=8: 4)
+        records = [self._record("0x1", priority=5), self._record("0x2"),
+                   self._record("0x3", is_library=True), self._record("0x4", priority=3)]
+        ef.fill_string_refs(records)
+        assert records[0].get("string_refs") is None
+        assert records[1]["string_refs"] == 4
+        assert records[2].get("string_refs") is None
+        assert records[3].get("string_refs") is None
+
+    def test_top_mode_and_full_selection_skip_the_scan(self, monkeypatch) -> None:
+        calls = []
+        monkeypatch.setattr(ef, "count_string_refs", lambda func, cap=8: calls.append(1) or 1)
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "top")
+        ef.fill_string_refs([self._record("0x1")])
+        assert calls == []
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "all")
+        ef.fill_string_refs([self._record("0x1", priority=1)])
+        assert calls == []
+
+    def test_cap(self, monkeypatch) -> None:
+        monkeypatch.setattr(ef, "DECOMPILE_MODE", "all")
+        monkeypatch.setattr(ef, "MAX_STRING_REF_FUNCTIONS", 2)
+        monkeypatch.setattr(ef, "count_string_refs", lambda func, cap=8: 1)
+        records = [self._record(f"0x{i}") for i in range(3)]
+        ef.fill_string_refs(records)
+        assert [bool(r.get("string_refs")) for r in records] == [True, True, False]
+
+
+class TestProgramFunctionsMeta:
+    def test_write_meta_counts_non_library_records(self, tmp_path) -> None:
+        path = str(tmp_path / "out.json")
+        ef.write_program_functions_meta(path, [_rec("0x1"), _rec("0x2", is_library=True)])
+        assert json.loads((tmp_path / "out.json.meta.json").read_text(encoding="utf-8")) == {
+            "program_functions": 1
+        }
+
+    def test_write_meta_never_raises(self, tmp_path) -> None:
+        # A directory cannot be opened as a file; the export must continue.
+        ef.write_program_functions_meta(str(tmp_path), [_rec("0x1")])
+
+
 class TestReadInput:
     def test_valid(self, tmp_path) -> None:
         path = tmp_path / "in.json"
@@ -207,6 +359,41 @@ class TestRunGhidra:
         assert "-deleteProject" in seen["cmd"]
         assert not os.path.exists(seen["dir"])  # temp directory cleaned up
 
+    def test_adds_valid_program_functions_meta_to_stats(self, monkeypatch) -> None:
+        def fake_run(cmd, **kwargs):
+            out_path = cmd[cmd.index("-postScript") + 3]
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump([], fh)
+            with open(out_path + ".meta.json", "w", encoding="utf-8") as fh:
+                json.dump({"program_functions": 42}, fh)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        self._patch(monkeypatch, fake_run)
+        stats: dict = {}
+        assert ghidra_runner.run_ghidra("s.exe", [], stats=stats) == []
+        assert stats == {"program_functions": 42}
+
+        stats = {"program_functions": 5}
+        ghidra_runner.run_ghidra("s.exe", [], stats=stats)
+        assert stats == {"program_functions": 47}
+
+    @pytest.mark.parametrize("meta", [None, "{not json", {"program_functions": "x"},
+                                      {"program_functions": True}, {}])
+    def test_missing_or_invalid_meta_leaves_stats_unchanged(self, monkeypatch, meta) -> None:
+        def fake_run(cmd, **kwargs):
+            out_path = cmd[cmd.index("-postScript") + 3]
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump([], fh)
+            if meta is not None:
+                with open(out_path + ".meta.json", "w", encoding="utf-8") as fh:
+                    fh.write(meta if isinstance(meta, str) else json.dumps(meta))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        self._patch(monkeypatch, fake_run)
+        stats = {"program_functions": 7}
+        ghidra_runner.run_ghidra("s.exe", [], stats=stats)
+        assert stats == {"program_functions": 7}
+
     def test_runs_even_with_empty_hints_and_findings(self, monkeypatch) -> None:
         calls = []
 
@@ -246,7 +433,7 @@ class TestDeepInspectionNode:
     def test_passes_hints_and_findings(self, monkeypatch) -> None:
         captured = {}
 
-        def fake_run_ghidra(path, hints, findings=None, decoded_hints=None, errors=None):
+        def fake_run_ghidra(path, hints, findings=None, decoded_hints=None, errors=None, stats=None):
             captured.update(path=path, hints=hints, findings=findings,
                             decoded_hints=decoded_hints)
             return [DecompiledFunction(offset="0x1", c_code="x")]
@@ -266,6 +453,20 @@ class TestDeepInspectionNode:
     def test_empty_result_is_passed_through(self, monkeypatch) -> None:
         monkeypatch.setattr(nodes, "run_ghidra", lambda *a, **k: [])
         assert nodes.deep_inspection_node(AgentState(file_path="x", route_flag="native")) == {"source_code": []}
+
+    def test_returns_program_functions_only_when_positive(self, monkeypatch) -> None:
+        def fake_run_ghidra(path, hints, findings=None, decoded_hints=None, errors=None, stats=None):
+            stats["program_functions"] = 37
+            return []
+
+        monkeypatch.setattr(nodes, "run_ghidra", fake_run_ghidra)
+        out = nodes.deep_inspection_node(AgentState(file_path="x", route_flag="native"))
+        assert out == {"source_code": [], "program_functions": 37}
+
+
+def test_agent_state_program_functions_defaults_to_zero() -> None:
+    assert AgentState(file_path="x").program_functions == 0
+    assert AgentState(file_path="x", program_functions=9).program_functions == 9
 
 
 class TestDeepInspectionGuard:
@@ -560,6 +761,75 @@ class TestMapIocsToFunctions:
         assert any("IoC mapping failed" in e for e in errors)
 
 
+class TestCountStringRefs:
+    def _program(self):
+        f1, f2 = _Func(0x401000, size=0x100), _Func(0x401100, size=0x100)
+        strings = [
+            _Data(0x500000, "first"),
+            _Data(0x500100, "shared"),
+            _Data(0x500200, "third"),
+            _Data(0x500300, "outside"),
+        ]
+        refs = {
+            0x500000: [_Ref(_Addr(0x401010))],
+            0x500100: [_Ref(_Addr(0x401020)), _Ref(_Addr(0x401110))],
+            0x500200: [_Ref(_Addr(0x401030)), _Ref(_Addr(0x401040))],  # duplicate target
+            0x500300: [_Ref(_Addr(0x600000))],  # outside every function
+        }
+        return _Program(strings, refs, [f1, f2]), f1, f2
+
+    def test_counts_distinct_strings_per_function(self, fake_ghidra) -> None:
+        prog, f1, f2 = self._program()
+        fake_ghidra(prog)
+        assert ef.count_string_refs(f1) == 3
+        assert ef.count_string_refs(f2) == 1
+
+    def test_stops_at_cap(self, fake_ghidra) -> None:
+        prog, f1, _ = self._program()
+        fake_ghidra(prog)
+        assert ef.count_string_refs(f1, cap=2) == 2
+        assert ef.count_string_refs(f1, cap=0) == 0
+
+    def test_any_exception_returns_zero(self, fake_ghidra) -> None:
+        fake_ghidra(None)
+        assert ef.count_string_refs(_Func(0x401000)) == 0
+
+    def test_instruction_reference_path(self, fake_ghidra) -> None:
+        class _Ins:
+            def __init__(self, offset):
+                self.offset = offset
+
+            def getAddress(self):
+                return _Addr(self.offset)
+
+        class _OutRef:
+            def __init__(self, target):
+                self.target = target
+
+            def getToAddress(self):
+                return self.target
+
+        class _Listing:
+            def getInstructions(self, body, forward):
+                return [_Ins(0x401010), _Ins(0x401020)]
+
+            def getDefinedDataAt(self, addr):
+                return object() if addr.getOffset() in (0x500000, 0x500100) else None
+
+        refs = {
+            0x401010: [_OutRef(_Addr(0x500000)), _OutRef(_Addr(0x500000))],
+            0x401020: [_OutRef(_Addr(0x500100)), _OutRef(_Addr(0x500200))],
+        }
+        program = type("P", (), {
+            "getReferenceManager": lambda self: type(
+                "RM", (), {"getReferencesFrom": lambda s, addr: refs.get(addr.getOffset(), [])}
+            )(),
+            "getListing": lambda self: _Listing(),
+        })()
+        fake_ghidra(program)
+        assert ef.count_string_refs(_Func(0x401000)) == 2
+
+
 class TestCollectRecordsWithIocs:
     def test_records_get_iocs_and_bonus(self, fake_ghidra) -> None:
         f1, f2 = _Func(0x401000), _Func(0x401100)
@@ -662,7 +932,7 @@ def test_map_decoded_hints_to_function_and_caller(fake_ghidra, monkeypatch):
     caller = _Func(0x402000, size=0x100)
     decoder = _Func(0x401000, size=0x100, callers=[caller])
     fake_ghidra(_Program([], {}, [decoder, caller]))
-    monkeypatch.setattr(ef, "toAddr", lambda n: _Addr(n), raising=False)
+    monkeypatch.setattr(ef, "toAddr", lambda h: _Addr(int(h, 16)), raising=False)
     hits = ef.map_decoded_hints_to_functions([{"value": "http://x", "function": 0x401010}])
     assert hits["0x401000"] == ["http://x"]
     assert hits["0x402000"] == ["http://x"]
@@ -671,9 +941,29 @@ def test_map_decoded_hints_to_function_and_caller(fake_ghidra, monkeypatch):
 def test_map_decoded_hints_rebases_floss_pie_address(fake_ghidra, monkeypatch):
     # FLOSS emulates PIE at 0x2000000; Ghidra loaded at 0x100000.
     fake_ghidra(_Program([], {}, [_Func(0x101000, size=0x1000)]))
-    monkeypatch.setattr(ef, "toAddr", lambda n: _Addr(n), raising=False)
+    monkeypatch.setattr(ef, "toAddr", lambda h: _Addr(int(h, 16)), raising=False)
     hits = ef.map_decoded_hints_to_functions([{"value": "http://x", "function": 0x2001229}])
     assert hits == {"0x101000": ["http://x"]}
+
+
+@pytest.mark.parametrize("entry, hint", [
+    (0x140001000, "0x140001010"),  # 64-bit PE: above the Java int range
+    (0x101000, "0x2001010"),       # PIE ELF: capa base 0x2000000, Ghidra base 0x100000
+])
+def test_capa_hints_map_to_functions(fake_ghidra, monkeypatch, entry, hint):
+    func = _Func(entry, size=0x100)
+    fake_ghidra(_Program([], {}, [func]))
+
+    def to_addr(value):  # like JPype: a Python int becomes a 32-bit Java int
+        if isinstance(value, int) and value > 0x7FFFFFFF:
+            raise OverflowError("Cannot convert value to Java int")
+        return _Addr(int(value, 16) if isinstance(value, str) else value)
+
+    monkeypatch.setattr(ef, "toAddr", to_addr, raising=False)
+    monkeypatch.setattr(
+        ef, "getFunctionContaining",
+        lambda addr: func if entry <= addr.getOffset() < entry + 0x100 else None, raising=False)
+    assert ef.map_hints_to_functions([{"offset": hint, "rule": "r"}]) == {hex(entry): ["r"]}
 
 
 # --------------------------------------------------------------------------- #

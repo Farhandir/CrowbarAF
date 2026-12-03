@@ -37,6 +37,7 @@ Note: pure logic (scoring/selection) can be imported and tested without Ghidra;
 
 import json
 import os
+from collections import deque
 
 DECOMPILE_TIMEOUT_SECONDS = int(os.environ.get("CROWBAR_DECOMPILE_TIMEOUT", "60"))
 
@@ -61,6 +62,11 @@ AUTO_ALL_CAP = int(os.environ.get("CROWBAR_AUTO_ALL_CAP", "300"))
 AUTO_TOP_N = int(os.environ.get("CROWBAR_AUTO_TOP_N", "300"))
 MAX_STUBS = 500  # upper bound on callee records without c_code
 MAX_SYSCALL_STUB_RECORDS = 500  # upper bound on extra syscall-stub records appended to the output
+MAX_STRING_REF_FUNCTIONS = 3000  # upper bound on functions scanned for string references
+MIN_CONTEXT_FUNCTION_BYTES = 32  # smallest priority-0 function worth a free decompile slot
+MAX_CONTEXT_DEPTH_BONUS = 8
+MAX_CONTEXT_STRING_REFS = 8
+MAX_CONTEXT_CALLEES = 10
 MAX_STUB_INSTRUCTIONS = 32
 MAX_STUB_BYTES = 256
 MAX_STUB_CALLS = 1
@@ -452,12 +458,59 @@ def effective_decompile_limit(total: int) -> int:
     return max(1, MAX_DECOMPILE)
 
 
+def context_score(record, depth):
+    """Usefulness of an otherwise unscored function for a free decompile slot.
+
+    String references and call-graph fan-out make a function interesting; a small
+    distance from an entry point adds context. ``depth=None`` means unreachable and
+    therefore adds no depth bonus.
+    """
+    string_refs = record.get("string_refs", 0) or 0
+    try:
+        string_refs = int(string_refs)
+    except (TypeError, ValueError):
+        string_refs = 0
+    callees = record.get("callees") or []
+    score = 2 * min(string_refs, MAX_CONTEXT_STRING_REFS) + min(len(callees), MAX_CONTEXT_CALLEES)
+    if depth is not None:
+        score += max(0, MAX_CONTEXT_DEPTH_BONUS - 2 * int(depth))
+    return score
+
+
+def entry_depths(records):
+    """BFS depth from entry/main functions over ``callees``: ``{offset: depth}``.
+
+    Iterative and cycle-safe: each record is visited once. Callees that are not part
+    of ``records`` (imports/externals) are ignored.
+    """
+    by_offset = {r["offset"]: r for r in records}
+    depths = {}
+    queue = deque()
+    for record in records:
+        if record.get("is_entry") or is_entry_name(record.get("name")):
+            if record["offset"] not in depths:
+                depths[record["offset"]] = 0
+                queue.append(record["offset"])
+    while queue:
+        offset = queue.popleft()
+        depth = depths[offset]
+        for callee in by_offset[offset].get("callees") or []:
+            if callee in depths or callee not in by_offset:
+                continue
+            depths[callee] = depth + 1
+            queue.append(callee)
+    return depths
+
+
 def plan_export(records):
     """Selects (functions to decompile, callee records without c_code) from the record list.
 
     * mode=auto: all if <=300 functions; otherwise the first 300.
     * mode=all: all functions; mode=top: the first MAX_DECOMPILE.
-    * If there are no scored functions: the largest non-library FALLBACK_DECOMPILE functions.
+    * If there are no scored functions: the largest non-library FALLBACK_DECOMPILE functions
+      in top mode; auto/all use the context ranking instead.
+    * Outside top mode, free slots are filled with useful priority-0 functions (32 bytes up
+      to LARGE_FUNCTION_BYTES), ranked by ``context_score``.
     * Direct (internal) callees of the selected functions are added as stubs (at most MAX_STUBS).
     """
     limit = effective_decompile_limit(len(records))
@@ -485,12 +538,29 @@ def plan_export(records):
     if scored:
         for r in scored:
             add(r)
-    else:
+    elif DECOMPILE_MODE == "top":
         pool = [r for r in records if not r["is_library"] and 0 < r["size"] <= LARGE_FUNCTION_BYTES]
         pool.sort(key=lambda r: (-r["size"], r["offset"]))
-        fallback_limit = min(FALLBACK_DECOMPILE, limit) if DECOMPILE_MODE == "top" else limit
+        fallback_limit = min(FALLBACK_DECOMPILE, limit)
         for r in pool[:min(len(pool), fallback_limit)]:
             add(r)
+
+    # Never displace a scored/entry function: only fill slots that are still free. The same
+    # ranking is used in auto/all when nothing scored at all (no top-mode fallback there).
+    if DECOMPILE_MODE != "top" and len(chosen) < limit:
+        depths = entry_depths(records)
+        pool = [
+            r for r in records
+            if not r.get("is_library")
+            and MIN_CONTEXT_FUNCTION_BYTES <= r["size"] <= LARGE_FUNCTION_BYTES
+            and r["offset"] not in seen
+        ]
+        pool.sort(key=lambda r: (
+            -context_score(r, depths.get(r["offset"])), -r["size"], r["offset"]))
+        for r in pool:
+            add(r)
+            if len(chosen) >= limit:
+                break
 
     by_offset = {r["offset"]: r for r in records}
     seen = set(r["offset"] for r in chosen)
@@ -693,8 +763,11 @@ def map_hints_to_functions(hints):
     hits = {}
     for hint in hints:
         try:
-            addr = toAddr(int(str(hint["offset"]), 16))  # noqa: F821 (Ghidra)
-            func = getFunctionContaining(addr)  # noqa: F821 (Ghidra)
+            func = None
+            for addr in _ghidra_candidates(int(str(hint["offset"]), 16)):
+                func = getFunctionContaining(addr)  # noqa: F821 (Ghidra)
+                if func is not None:
+                    break
             if func is None:
                 continue
             entry = fmt_addr(func.getEntryPoint())
@@ -805,11 +878,105 @@ def map_iocs_to_functions(target_iocs):
     return hits
 
 
-FLOSS_PIE_BASE = 0x2000000  # FLOSS/PyVivisect emulation base for PIE samples
+def _is_string_data(data):
+    """Heuristic for a defined string (tolerant of minimal fake Ghidra objects)."""
+    try:
+        value = data.getValue()
+    except Exception:
+        value = None
+    if isinstance(value, str):
+        return True
+    try:
+        type_name = str(data.getDataType().getName()).lower()
+    except Exception:
+        type_name = ""
+    if "string" in type_name or "unicode" in type_name:
+        return True
+    # Unknown object/value (old API surface or a test fake): keep it rather than undercount.
+    return value is None
+
+
+def count_string_refs(func, cap=8):
+    """Number of distinct defined strings referenced from the function body (at most ``cap``).
+
+    Uses the reference manager and listing like ``map_iocs_to_functions``. Any error
+    (broken Ghidra object, unsupported API) yields 0 so it can never abort the export.
+    """
+    try:
+        cap = int(cap)
+        if cap <= 0:
+            return 0
+        ref_manager = currentProgram.getReferenceManager()  # noqa: F821 (Ghidra)
+        body = func.getBody()
+        try:
+            listing = currentProgram.getListing()  # noqa: F821 (Ghidra)
+            instructions = list(listing.getInstructions(body, True))
+        except Exception:
+            instructions = None
+
+        seen = set()
+        count = 0
+        if instructions:
+            for ins in instructions:
+                for ref in ref_manager.getReferencesFrom(ins.getAddress()):
+                    target = ref.getToAddress()
+                    if target is None or not target.isMemoryAddress():
+                        continue
+                    offset = target.getOffset()
+                    if offset in seen:
+                        continue
+                    data = listing.getDefinedDataAt(target)
+                    if data is None or not _is_string_data(data):
+                        continue
+                    seen.add(offset)
+                    count += 1
+                    if count >= cap:
+                        return count
+            return count
+
+        # Fallback for API surfaces without instruction iteration (fakes / older Ghidra):
+        # scan defined strings and keep those referenced from inside this function.
+        for data in _iter_defined_data():
+            if not _is_string_data(data):
+                continue
+            addr = data.getAddress()
+            offset = addr.getOffset()
+            if offset in seen:
+                continue
+            for ref in ref_manager.getReferencesTo(addr):
+                source = ref.getFromAddress()
+                if source is None or not source.isMemoryAddress():
+                    continue
+                try:
+                    in_body = bool(body.contains(source))
+                except Exception:
+                    try:
+                        in_body = bool(func.contains(source.getOffset()))
+                    except Exception:
+                        in_body = True
+                if not in_body:
+                    continue
+                seen.add(offset)
+                count += 1
+                break
+            if count >= cap:
+                return count
+        return count
+    except Exception:
+        return 0
+
+
+VIVISECT_PIE_BASE = 0x2000000  # capa/FLOSS (PyVivisect) load base for PIE samples
+
+
+def _to_address(n):
+    """int -> Ghidra Address. Passed as a hex string: a Python int above 0x7fffffff makes JPype
+    pick toAddr(int) and overflow, which dropped every hint of 64-bit PE files."""
+    return toAddr("0x%x" % n)  # noqa: F821
 
 
 def _ghidra_candidates(raw):
-    """Address candidates: raw, and (for PIE) FLOSS base 0x2000000 -> Ghidra image base."""
+    """Address candidates: raw, and (for PIE) capa/FLOSS base 0x2000000 -> Ghidra image base."""
     if raw is None:
         return []
     try:
@@ -818,15 +985,15 @@ def _ghidra_candidates(raw):
         return []
     out = []
     try:
-        a = toAddr(n)  # noqa: F821
+        a = _to_address(n)
         if a is not None:
             out.append(a)
     except Exception:
         pass
-    if n >= FLOSS_PIE_BASE:
+    if n >= VIVISECT_PIE_BASE:
         try:
             base = currentProgram.getImageBase().getOffset()  # noqa: F821
-            a = toAddr(n - FLOSS_PIE_BASE + base)  # noqa: F821
+            a = _to_address(n - VIVISECT_PIE_BASE + base)
             if a is not None:
                 out.append(a)
         except Exception:
@@ -1000,6 +1167,44 @@ def collect_records(hits, combo_apis, ioc_hits=None, syscall_stubs=None):
     return records
 
 
+def fill_string_refs(records):
+    """Counts string references for priority-0 candidates when free decompile slots exist.
+
+    Top mode never fills free slots, so it skips the (Ghidra-side, potentially expensive)
+    scan entirely. At most ``MAX_STRING_REF_FUNCTIONS`` records are inspected.
+    """
+    if DECOMPILE_MODE == "top":
+        return
+    limit = effective_decompile_limit(len(records))
+    preselected = sum(
+        1 for record in records
+        if (record.get("priority") or 0) > 0
+        or record.get("is_entry")
+        or is_entry_name(record.get("name"))
+    )
+    if preselected >= limit:
+        return
+    candidates = [
+        record for record in records
+        if not record.get("is_library") and (record.get("priority") or 0) == 0
+    ]
+    for record in candidates[:MAX_STRING_REF_FUNCTIONS]:
+        record["string_refs"] = count_string_refs(record["_func"])
+
+
+def write_program_functions_meta(out_json_path, records):
+    """Writes ``<out_json_path>.meta.json`` with the real (non-library) function count.
+
+    Never raises: a metadata failure must not fail the export itself.
+    """
+    try:
+        count = sum(1 for record in records if not record.get("is_library"))
+        with open(out_json_path + ".meta.json", "w", encoding="utf-8") as fh:
+            json.dump({"program_functions": count}, fh, ensure_ascii=True)
+    except Exception as exc:
+        printerr("[export_functions] failed to write meta file: " + str(exc))  # noqa: F821
+
+
 def main():
     from ghidra.app.decompiler import DecompInterface
 
@@ -1030,6 +1235,8 @@ def main():
 
         records = collect_records(hits, combo_set, ioc_hits, syscall_stubs)
         propagate_priority(records)
+        write_program_functions_meta(out_json_path, records)
+        fill_string_refs(records)
         chosen, stubs = plan_export(records)
         println("[export_functions] scanned %d functions (%d library/stub), %d to decompile, %d stubs" % (  # noqa: F821
             len(records), sum(1 for r in records if r["is_library"]), len(chosen), len(stubs)))
@@ -1046,6 +1253,7 @@ def main():
             record["xrefs"] = get_xrefs(record["_func"])
             del record["_func"]
             record.pop("is_entry", None)
+            record.pop("string_refs", None)
             results.append(record)
 
         # All detected syscall names must reach the host (import-combo matching on static binaries),
@@ -1061,6 +1269,7 @@ def main():
             record["xrefs"] = get_xrefs(record["_func"])
             del record["_func"]
             record.pop("is_entry", None)
+            record.pop("string_refs", None)
             results.append(record)
             output_offsets.add(record["offset"])
             extra += 1

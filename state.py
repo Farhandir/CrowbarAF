@@ -176,6 +176,13 @@ class AgentState(BaseModel):
         description="Function-level decompile outputs.",
     )
 
+    # Real number of non-library functions in the analyzed program (Ghidra meta).
+    # 0 means unknown (e.g. an older state or a run where Ghidra did not report it).
+    program_functions: int = Field(
+        default=0,
+        description="Real non-library function count of the program (0 = unknown).",
+    )
+
     # Intermediate outputs produced by the AI agents
     iocs: dict[str, list[str]] = Field(default_factory=dict)  # ioc_extractor_node
     intent_analysis: str = ""  # ai_reverser_agent
