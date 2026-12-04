@@ -47,6 +47,9 @@ _VERSION_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _VERSION_V_CONTEXT_RE = re.compile(r"\bv$", re.IGNORECASE)
+# Documentation ranges (RFC 5737): never routable, they only appear in examples and comments.
+_DOC_NETS = tuple(ipaddress.ip_network(n) for n in
+                  ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
 _DER_TAIL_RE = re.compile(r"(?<=[a-z])0[0-9a-z]{0,2}$")
 
 # XML namespaces / signature infrastructure that regularly appears in PE
@@ -78,6 +81,14 @@ ENCRYPTED_PAYLOAD_KIND = "encrypted_payload"
 # were inconclusive (for example obfuscation that static deobfuscation could not open).
 SCRIPT_INCONCLUSIVE_REASON = "script sample: static script findings inconclusive (no decompilable code)"
 GHIDRA_FIRST_ACTION = "run Ghidra decompilation first"
+# Plain file I/O: almost every program does it, so on its own it is not a reason for review.
+# Deliberately short; any capa value that is not listed here still requires review.
+ORDINARY_CAPA = frozenset({
+    "create or open file", "read file on linux", "read file on windows",
+    "write file on linux", "write file on windows",
+    "c0016 - create file (file system)", "c0051 - read file (file system)",
+    "c0052 - writes file (file system)",
+})
 CONFIDENCE_FLOOR = 0.7
 LLM_MIN_SUSPICIOUS = int(os.getenv("CROWBAR_LLM_MIN_SUSPICIOUS", "3"))
 LLM_MIN_BEHAVIORS = int(os.getenv("CROWBAR_LLM_MIN_BEHAVIORS", "3"))
@@ -114,7 +125,7 @@ def _ip_token_is_benign(token: str, before: str) -> bool:
     if not isinstance(ip, ipaddress.IPv4Address):
         return False
     if (ip.is_multicast or ip.is_loopback or ip.is_unspecified
-            or ip.is_reserved or ip.is_link_local):
+            or ip.is_reserved or ip.is_link_local or any(ip in net for net in _DOC_NETS)):
         return True
     octets = token.split(".")
     # Last octet 0/255: network/broadcast, and what 4-part versions look like.
@@ -213,9 +224,29 @@ _PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in
 # Text before a token that sits inside an SVG path attribute (d="M2 9 ... 0-1.5.75.75").
 _SVG_PATH_RE = re.compile(r"<path\b[^<>]*\bd=[\"'][^\"'<>]*$", re.IGNORECASE)
 
+# X.509 attribute/extension and Curve25519/448 OIDs ("2.5.4.10", "2.5.29.17", "1.3.101.110").
+_OID_RE = re.compile(r"(?:2\.5\.4|2\.5\.29|1\.3\.101)\.\d{1,3}")
+# JSON version field ("version": "1.14.4.1") and the bounds of a version range ("[,2.2.185.7]").
+_JSON_VERSION_RE = re.compile(r"\"version\"\s*:\s*\"$", re.IGNORECASE)
+_VERSION_RANGE_OPEN = "[,"
+
+
+def _is_version_or_path_context(text: str, start: int, end: int) -> bool:
+    """The dotted number at ``text[start:end]`` is a version field/range or an SVG coordinate."""
+    before = text[:start]
+    if _SVG_PATH_RE.search(before):
+        return True
+    if _JSON_VERSION_RE.search(before) and text[end:end + 1] == '"':
+        return True
+    return before.endswith(_VERSION_RANGE_OPEN) and text[end:end + 1] == "]"
+
 
 def _is_weak_ip_token(token: str, text: str) -> bool:
-    """A LAN address or an SVG coordinate run: not a strong C2 endpoint on its own."""
+    """A LAN address, OID, version field or SVG coordinate run: not a strong C2 endpoint on its own.
+
+    The token is kept as medium evidence, never dropped: an attacker can also write an address
+    in a version field.
+    """
     host = token
     if "://" in token:
         try:
@@ -228,9 +259,12 @@ def _is_weak_ip_token(token: str, text: str) -> bool:
         return False
     if any(ip in net for net in _PRIVATE_NETS):
         return True
-    # Every occurrence must be a coordinate; one use outside a path keeps the token strong.
-    spots = [m.start() for m in re.finditer(re.escape(token), text)]
-    return bool(spots) and all(_SVG_PATH_RE.search(text[:i]) for i in spots)
+    # Every occurrence must be in such a context; one use outside it keeps the token strong.
+    # A port or path after an OID-like number ("2.5.4.10:443") means it is used as an address.
+    spots = [m.span() for m in re.finditer(re.escape(token), text)]
+    if _OID_RE.fullmatch(token):
+        return all(text[end:end + 1] not in (":", "/") for _, end in spots)
+    return bool(spots) and all(_is_version_or_path_context(text, a, b) for a, b in spots)
 
 
 def is_domain_url_finding(f: Finding) -> bool:
@@ -240,7 +274,7 @@ def is_domain_url_finding(f: Finding) -> bool:
     medium ``url`` signal, not the strong ``c2`` signal: documentation, license and project URLs
     are common in benign binaries. Private (LAN) IPs and SVG path coordinates that look like an IP
     are treated the same way. Public raw IPs, IP-host URLs and high-confidence IoCs without a
-    URL token keep the strong ``c2`` signal.
+    URL token keep the strong ``c2`` signal. OIDs and version fields/ranges are weak too.
     """
     tokens = c2_like_tokens(f.value or "")
     return bool(tokens) and not any(
@@ -267,6 +301,12 @@ def is_high_authority(f: Finding) -> bool:
 def is_medium_authority(f: Finding) -> bool:
     src = (f.source or "").lower()
     return src in MEDIUM_AUTHORITY and (f.confidence or 0) >= CONFIDENCE_FLOOR
+
+
+def is_ordinary_capability(f: Finding) -> bool:
+    """A capa finding that only says the program opens, reads or writes files."""
+    return ((f.source or "").lower() == "capa"
+            and (f.value or "").strip().lower() in ORDINARY_CAPA)
 
 
 def _claims_benign(value: str) -> bool:
@@ -428,8 +468,10 @@ def compute_verdict(
     # Domain-name URLs: medium "url" signal; IPs and other critical IoCs: strong "c2" signal.
     low_url = [f for f in low if is_domain_url_finding(f)]
     low_c2 = [f for f in low if not is_domain_url_finding(f)]
-    medium =[f for f in _unique_findings([f for f in findings if is_medium_authority(f)])
+    medium = [f for f in _unique_findings([f for f in findings if is_medium_authority(f)])
               if not is_critical_finding(f)]
+    # Ordinary capabilities stay in ``signals`` (they can corroborate) but do not force a review.
+    review_medium = [f for f in medium if not is_ordinary_capability(f)]
 
     # Independent evidence classes. A malicious verdict needs at least one
     # strong signal (LLM-suspicious function, YARA, or IP/IoC C2 string) plus a
@@ -538,7 +580,7 @@ def compute_verdict(
         verdict = NEEDS_REVIEW
         reasons.append(f"{len(unverified)} unverified critical finding(s) (string not found in the "
                        "file bytes); cannot support a malicious verdict")
-    elif medium:
+    elif review_medium:
         verdict = NEEDS_REVIEW
         reasons.append(f"{len(medium)} medium-authority finding(s) (capa/import/IoC/script)")
     elif low:

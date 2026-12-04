@@ -48,10 +48,10 @@ def setup_function() -> None:
 
 def test_build_batch_context_has_one_findings_block():
     fns = [_fn("0x1"), _fn("0x2")]
-    findings = [Finding(source="floss", kind="string", value="http://192.0.2.1/gate", address=None)]
+    findings = [Finding(source="floss", kind="string", value="http://198.18.2.1/gate", address=None)]
     text, stats = build_batch_context(fns, findings, budget_tokens=1000)
     assert text.count("FINDINGS") == 1
-    assert "http://192.0.2.1/gate" in text
+    assert "http://198.18.2.1/gate" in text
     assert stats["functions"] == 2
 
 
