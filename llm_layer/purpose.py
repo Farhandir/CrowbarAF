@@ -12,6 +12,7 @@ it never removes YARA/C2 evidence. All sample-derived text goes into the prompt 
 from __future__ import annotations
 
 import json
+import math
 
 from .context import neutralize_value
 from .summarize import _parse
@@ -22,6 +23,8 @@ ASSESSMENTS = ("malicious", "dual_use", "benign_tool", "unclear")
 CONFIDENCES = ("high", "medium", "low")
 
 MAX_FUNCTIONS = 120
+# One dissenting answer in four is enough doubt: an unstable opinion is not strong evidence.
+EXPLAINED_SHARE = 0.25
 # Reasoning tokens count toward the limit; 6000 truncated several answers.
 MAX_ANSWER_TOKENS = 12000
 MAX_CAPA_RULES = 60
@@ -303,14 +306,16 @@ def assess_purpose(
     return result
 
 
-def vote_purpose(*args, votes: int = 3, **kwargs) -> dict:
-    """Majority of up to ``votes`` independent assessments (answers vary between calls).
+def vote_purpose(*args, votes: int = 9, **kwargs) -> dict:
+    """Up to ``votes`` independent assessments (answers vary between calls).
 
-    Stops as soon as one side has a majority. A failed answer counts as "not explained"
+    The llm signal is strong only while the model is consistent: when at least
+    ``EXPLAINED_SHARE`` of the answers explain the program, the result is "explained".
+    Stops as soon as the outcome is fixed. A failed answer counts as "not explained"
     (fail-closed). Returns one answer from the winning side plus the vote counts.
     """
     votes = max(1, votes)
-    need = votes // 2 + 1
+    need = math.ceil(votes * EXPLAINED_SHARE)
     explained: list[dict] = []
     other: list[dict] = []
     while len(explained) < need and len(other) <= votes - need:

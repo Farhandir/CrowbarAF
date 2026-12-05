@@ -263,7 +263,7 @@ def _is_weak_ip_token(token: str, text: str) -> bool:
     # A port or path after an OID-like number ("2.5.4.10:443") means it is used as an address.
     spots = [m.span() for m in re.finditer(re.escape(token), text)]
     if _OID_RE.fullmatch(token):
-        return all(text[end:end + 1] not in (":", "/") for _, end in spots)
+        return not any(re.match(r":\d|/", text[end:]) for _, end in spots)
     return bool(spots) and all(_is_version_or_path_context(text, a, b) for a, b in spots)
 
 
@@ -279,6 +279,20 @@ def is_domain_url_finding(f: Finding) -> bool:
     tokens = c2_like_tokens(f.value or "")
     return bool(tokens) and not any(
         token_has_ip_host(t) and not _is_weak_ip_token(t, f.value or "") for t in tokens)
+
+
+# An address inside a sentence of this many words is text (a section number, a doc example).
+PROSE_WORDS = 8
+
+
+def _is_prose_ip(f: Finding, functions: list[FunctionInfo]) -> bool:
+    """A port-less raw IP inside a sentence that no function uses: medium evidence, like a URL."""
+    value = f.value or ""
+    tokens = [t for t in c2_like_tokens(value) if token_has_ip_host(t)]
+    if (not tokens or len(value.split()) < PROSE_WORDS or f.address
+            or any("://" in t or re.search(re.escape(t) + r"(?::\d|/)", value) for t in tokens)):
+        return False
+    return not linked_critical_ids([f], functions)
 
 
 def is_critical_finding(f: Finding) -> bool:
@@ -466,8 +480,8 @@ def compute_verdict(
     high = [f for f in critical if is_high_authority(f)]
     low = [f for f in critical if not is_high_authority(f)]
     # Domain-name URLs: medium "url" signal; IPs and other critical IoCs: strong "c2" signal.
-    low_url = [f for f in low if is_domain_url_finding(f)]
-    low_c2 = [f for f in low if not is_domain_url_finding(f)]
+    low_url = [f for f in low if is_domain_url_finding(f) or _is_prose_ip(f, functions)]
+    low_c2 = [f for f in low if f not in low_url]
     medium = [f for f in _unique_findings([f for f in findings if is_medium_authority(f)])
               if not is_critical_finding(f)]
     # Ordinary capabilities stay in ``signals`` (they can corroborate) but do not force a review.
@@ -714,7 +728,7 @@ def compute_verdict(
             {"id": finding_id(f), "source": f.source, "kind": f.kind,
              "value": (f.value or "")[:160], "address": f.address,
              "tier": ("high" if is_high_authority(f)
-                      else "url" if is_domain_url_finding(f) else "c2_like")}
+                      else "url" if f in low_url else "c2_like")}
             for f in critical[:20]
         ],
         "unverified_findings": [
