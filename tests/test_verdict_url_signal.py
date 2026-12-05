@@ -36,7 +36,7 @@ def test_doc_url_plus_capa_is_needs_review_with_explicit_reasons():
 
 
 def test_ip_host_url_plus_capa_stays_malicious():
-    result = compute_verdict([_fn()], [_floss("http://198.51.100.7/gate.php"), CAPA],
+    result = compute_verdict([_fn()], [_floss("http://198.18.100.7/gate.php"), CAPA],
                              {"0x1": _benign()})
     assert result["verdict"] == "malicious"
     assert "c2" in result["counts"]["signals"]
@@ -45,14 +45,14 @@ def test_ip_host_url_plus_capa_stays_malicious():
 
 
 def test_raw_ip_plus_capa_stays_malicious():
-    result = compute_verdict([_fn()], [_floss("connect 198.51.100.7:4444"), CAPA],
+    result = compute_verdict([_fn()], [_floss("connect 198.18.100.7:4444"), CAPA],
                              {"0x1": _benign()})
     assert result["verdict"] == "malicious"
     assert result["counts"]["signals"] == ["c2", "capa"]
 
 
 def test_mixed_domain_and_ip_finding_is_strong_c2():
-    f = _floss("https://evil.example.net/a 198.51.100.7")
+    f = _floss("https://evil.example.net/a 198.18.100.7")
     assert is_domain_url_finding(f) is False
     result = compute_verdict([_fn()], [f, CAPA], {"0x1": _benign()})
     assert result["verdict"] == "malicious"
@@ -100,7 +100,7 @@ def test_unverified_domain_url_is_not_a_url_signal():
 # --------------------------------------------------------------------------- #
 # c2 (IP/IoC string) and url (domain URL) are one network-string class
 # --------------------------------------------------------------------------- #
-IP_STRING = "connect 198.51.100.7:4444"
+IP_STRING = "connect 198.18.100.7:4444"
 EVIL_URL = "https://update-cdn.example.net/x"
 
 

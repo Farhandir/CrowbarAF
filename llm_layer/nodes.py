@@ -223,7 +223,7 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
             llm_functions, result.summaries, findings, client,
             file_type=getattr(getattr(state, "sample", None), "file_type", "") or "",
             capa_rules=[str(r) for r in caps or []],
-            votes=int(os.getenv("CROWBAR_LLM_PURPOSE_VOTES", "3")))
+            votes=int(os.getenv("CROWBAR_LLM_PURPOSE_VOTES", "9")))
     verdict = compute_verdict(all_functions, findings, result.summaries,
                               packed=packed, analysis_failures=result.failures,
                               tool_failures=tool_failures,

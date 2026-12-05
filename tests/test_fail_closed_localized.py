@@ -5,7 +5,7 @@ Synthetic data only.
 from llm_layer.types import Finding, FunctionInfo, FunctionSummary
 from llm_layer.verdict import apply_fail_closed, compute_verdict, linked_critical_ids
 
-C2 = "http://203.0.113.9/gate.php"
+C2 = "http://198.18.113.9/gate.php"
 
 
 def _fn(offset, code="", iocs=None):
@@ -67,7 +67,7 @@ def test_addressed_finding_unchanged():
 def test_mixed_linked_and_unlinked_globals():
     user = _fn("0x10", iocs=[C2])
     other = _fn("0x20")
-    unlinked = Finding(source="floss", kind="url", value="http://198.51.100.7/x", confidence=0.9)
+    unlinked = Finding(source="floss", kind="url", value="http://198.18.100.7/x", confidence=0.9)
     findings = [_c2(), unlinked]
     linked = linked_critical_ids(findings, [user, other])
     # The unlinked one is still global, so "other" is fail-closed by it.

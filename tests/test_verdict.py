@@ -9,7 +9,7 @@ from llm_layer.verdict import apply_fail_closed, compute_verdict, finding_id, is
 from state import AgentState
 from state import Finding as StateFinding
 
-C2 = "http://192.0.2.1:4444/gate.php"
+C2 = "http://198.18.2.1:4444/gate.php"
 
 
 def _fn(offset="0x1"):
@@ -76,7 +76,7 @@ def test_unverified_c2_cannot_corroborate_llm_or_capa():
 
 
 def test_verified_corroboration_still_malicious_and_unverified_is_ignored():
-    findings = [_yara(), _c2(verified=True), Finding(source="floss", kind="ip", value="203.0.113.9",
+    findings = [_yara(), _c2(verified=True), Finding(source="floss", kind="ip", value="198.18.113.9",
                                                       verified=False)]
     v = compute_verdict([_fn()], findings, {"0x1": _benign()})
     assert v["verdict"] == "malicious"

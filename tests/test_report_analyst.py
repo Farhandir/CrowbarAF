@@ -6,7 +6,7 @@ import json
 import report
 
 DOMAIN_URL = "https://www.gnu.org/software/coreutils/"
-IP_URL = "http://198.51.100.7/gate.php"
+IP_URL = "http://198.18.100.7/gate.php"
 C2_URL = "https://evil.example.net/a"
 
 
@@ -97,7 +97,7 @@ def test_verdict_evidence_rows_and_strengths():
     assert all(len(r["value"]) <= 160 for r in rep["verdict_evidence"])
     # Values are defanged in the evidence table.
     c2_row = rep["verdict_evidence"][1]
-    assert c2_row["value"] == "hxxp://198.51.100[.]7/gate.php"
+    assert c2_row["value"] == "hxxp://198.18.100[.]7/gate.php"
     assert "http://" not in c2_row["value"]
 
 
@@ -113,7 +113,7 @@ def test_c2_weight_uses_raw_token_before_defanging():
     ]))
     weights = {c["token"]: c["weight"]
                for c in rep["verdict"]["c2_review"]["candidates"]}
-    assert weights["hxxp://198.51.100[.]7/gate.php"] == "strong (IP)"
+    assert weights["hxxp://198.18.100[.]7/gate.php"] == "strong (IP)"
     assert weights["hxxps://evil.example[.]net/a"] == "medium (domain URL)"
     assert IP_URL not in weights
 
@@ -182,7 +182,7 @@ def test_new_sections_are_defanged():
         assert "http://" not in rendered
         assert "https://" not in rendered
         assert "hxxps://evil.example[.]net/a" in rendered
-        assert "hxxp://198.51.100[.]7/gate.php" in rendered
+        assert "hxxp://198.18.100[.]7/gate.php" in rendered
 
 
 def test_state_without_verdict_renders():

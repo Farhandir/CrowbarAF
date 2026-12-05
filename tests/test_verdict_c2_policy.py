@@ -68,11 +68,11 @@ def test_c2_like_tokens_ignores_longer_dotted_or_numeric_sequences():
 # c2_like_tokens: real endpoints survive
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("value, expected", [
-    ("http://192.0.2.1:4444/gate.php", ["http://192.0.2.1:4444/gate.php"]),
-    ("203.0.113.9/new.php", ["203.0.113.9"]),
+    ("http://198.18.2.1:4444/gate.php", ["http://198.18.2.1:4444/gate.php"]),
+    ("198.18.113.9/new.php", ["198.18.113.9"]),
     ("connect to 10.0.0.5", ["10.0.0.5"]),
     ("https://evil.example.net/a", ["https://evil.example.net/a"]),
-    ("http://198.51.100.7/x", ["http://198.51.100.7/x"]),
+    ("http://198.18.100.7/x", ["http://198.18.100.7/x"]),
 ])
 def test_c2_like_tokens_returns_real_endpoint(value, expected):
     assert c2_like_tokens(value) == expected
@@ -85,7 +85,7 @@ def test_c2_like_tokens_mixed_returns_only_the_real_url():
 
 
 def test_c2_like_tokens_deduplicates_and_strips_trailing_punctuation():
-    assert c2_like_tokens("http://198.51.100.7/x") == ["http://198.51.100.7/x"]
+    assert c2_like_tokens("http://198.18.100.7/x") == ["http://198.18.100.7/x"]
     assert c2_like_tokens(
         "see http://evil.example.net/a), then http://evil.example.net/a."
     ) == ["http://evil.example.net/a"]
@@ -97,7 +97,7 @@ def test_c2_like_tokens_deduplicates_and_strips_trailing_punctuation():
 def test_manifest_floss_finding_is_not_critical_but_c2_url_is():
     assert is_critical_finding(Finding(source="floss", kind="string", value=MANIFEST)) is False
     assert is_critical_finding(
-        Finding(source="floss", kind="url", value="http://192.0.2.1:4444/gate.php")
+        Finding(source="floss", kind="url", value="http://198.18.2.1:4444/gate.php")
     ) is True
 
 

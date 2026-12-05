@@ -8,7 +8,7 @@ from llm_layer.types import Finding
 from llm_layer.verdict import GHIDRA_FIRST_ACTION, SCRIPT_INCONCLUSIVE_REASON, compute_verdict, is_critical_finding
 
 COMBO = Finding(source="script", kind="combo", value="Download-Write-Execute", confidence=0.8)
-URL = Finding(source="script", kind="url", value="http://203.0.113.9/p.js", confidence=0.7)
+URL = Finding(source="script", kind="url", value="http://198.18.113.9/p.js", confidence=0.7)
 DOMAIN = Finding(source="script", kind="domain", value="example.net", confidence=0.5)
 ENCRYPTED = Finding(
     source="script",
@@ -60,7 +60,7 @@ def test_combo_plus_independent_yara_is_malicious():
 
 
 def test_script_combo_plus_floss_c2_is_not_script_only():
-    floss = Finding(source="floss", kind="url", value="http://198.51.100.7/g", confidence=0.7)
+    floss = Finding(source="floss", kind="url", value="http://198.18.100.7/g", confidence=0.7)
     v = compute_verdict([], [COMBO, floss], {})
     assert v["verdict"] == "malicious"
 
@@ -191,7 +191,7 @@ def test_embedded_pe_alone_needs_review_with_script_signal():
 
 
 def test_deobf_combo_plus_script_url_is_capped_at_review():
-    deobf_url = Finding(source="script", kind="deobf_url", value="http://203.0.113.9/p.js",
+    deobf_url = Finding(source="script", kind="deobf_url", value="http://198.18.113.9/p.js",
                         confidence=0.7)
     v = compute_verdict([], [DEOBF_COMBO, deobf_url], {})
     assert v["verdict"] == "needs_review"

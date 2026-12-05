@@ -75,16 +75,17 @@ def test_suspicious_functions_beyond_the_cap_are_reported():
 
 
 @pytest.mark.parametrize("answers, explained, calls", [
-    ("yy", True, 2), ("nn", False, 2), ("yny", True, 3), ("nyn", False, 3), ("xx", False, 2),
+    ("yyy", True, 3), ("nnnnnnn", False, 7), ("nnynnyy", True, 7), ("nnnnnnyn", False, 8),
+    ("xxxxxxx", False, 7),
 ])
-def test_majority_vote_stops_early_and_fails_closed(monkeypatch, answers, explained, calls):
+def test_unstable_opinion_is_explained_and_failures_are_not(monkeypatch, answers, explained, calls):
     from llm_layer import purpose as mod
     from llm_layer.verdict import purpose_explains_behavior
 
     kinds = {"y": OK, "n": {**OK, "assessment": "malicious"}, "x": {**OK, "llm": False}}
     queue = [{**kinds[a], "prompt_tokens": 10, "completion_tokens": None} for a in answers]
     monkeypatch.setattr(mod, "assess_purpose", lambda *a, **k: queue.pop(0))
-    result = mod.vote_purpose()
+    result = mod.vote_purpose(votes=9)
     assert purpose_explains_behavior(result) is explained
     assert result["votes"]["total"] == calls and result["prompt_tokens"] == 10 * calls
     assert not queue
@@ -113,7 +114,7 @@ def test_pipeline_uses_the_purpose_vote():
     })
     verdict = run_reverser(state, client=Client())["verdict"]
     assert verdict["verdict"] == "needs_review"
-    assert verdict["purpose"]["votes"] == {"explained": 2, "total": 2}
+    assert verdict["purpose"]["votes"] == {"explained": 3, "total": 3}
 
 
 def test_coverage_uses_the_real_program_size():
@@ -123,3 +124,33 @@ def test_coverage_uses_the_real_program_size():
     result = compute_verdict([fn], [], summaries, program_functions=100)
     assert result["verdict"] == "unknown"
     assert result["coverage"]["total"] == 100 and result["coverage"]["ratio"] == 0.01
+
+
+SENTENCE = "see section {} of the standard for the layout of this box and its fields"
+
+
+def test_unused_ip_inside_a_sentence_is_medium_evidence():
+    result = _run([_floss(SENTENCE.format("8.11.14.1")), CAPA], OK)
+    assert result["verdict"] == "needs_review"
+    assert result["counts"]["signals"] == ["capa", "llm", "url"]
+
+
+@pytest.mark.parametrize("value", [
+    "45.77.10.12", "connect 45.77.10.12", SENTENCE.format("45.77.10.12:443"),
+    SENTENCE.format("http://45.77.10.12/x"),
+])
+def test_ip_that_can_be_an_endpoint_stays_strong(value):
+    assert "c2" in _run([_floss(value), CAPA], OK)["counts"]["signals"]
+
+
+def test_ip_in_a_sentence_used_by_code_stays_strong():
+    text = SENTENCE.format("45.77.10.12")
+    fn = FunctionInfo(offset="0x1", name="f", c_code=f'connect("{text}");')
+    summary = FunctionSummary(offset="0x1", summary="connects", suspicious=True)
+    result = compute_verdict([fn], [_floss(text), CAPA], {"0x1": summary}, purpose=OK)
+    assert "c2" in result["counts"]["signals"]
+
+
+def test_colon_after_an_oid_is_a_port_only_before_a_digit():
+    assert "c2" not in _run([_floss('2.5.29.17 = "{text}"; %ws/2.5.29.18: %ws'), CAPA], OK)["counts"]["signals"]
+    assert "c2" in _run([_floss("2.5.29.18:443"), CAPA], OK)["counts"]["signals"]

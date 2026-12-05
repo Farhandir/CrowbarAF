@@ -231,7 +231,7 @@ class FakeClient:
 def test_pipeline_fail_closed_with_critical_c2():
     fn = _fn("0x1", "int f(){return 1;}")
     findings = [Finding(source="floss", kind="string",
-                        value="http://192.0.2.1:4444/gate.php", address=None)]
+                        value="http://198.18.2.1:4444/gate.php", address=None)]
     res = analyze([fn], findings, FakeClient(), budget_tokens=1000)
     s = res.summaries["0x1"]
     assert s.suspicious is None
@@ -251,7 +251,7 @@ def test_pipeline_yara_plus_c2_is_malicious():
     fn = _fn("0x1", "int f(){return 1;}")
     findings = [
         Finding(source="yara", kind="rule", value="Malware.X", address=None),
-        Finding(source="floss", kind="string", value="http://192.0.2.1:4444/gate.php", address=None),
+        Finding(source="floss", kind="string", value="http://198.18.2.1:4444/gate.php", address=None),
     ]
     res = analyze([fn], findings, FakeClient(), budget_tokens=1000)
     assert compute_verdict([fn], findings, res.summaries)["verdict"] == "malicious"
@@ -532,9 +532,9 @@ def test_critical_c2_is_included_even_when_last():
     findings = [Finding(source="floss", kind="string", value=f"noise_{i}", address=None)
                 for i in range(30)]
     findings.append(Finding(source="floss", kind="string",
-                            value="http://192.0.2.1:4444/gate.php", address=None))
+                            value="http://198.18.2.1:4444/gate.php", address=None))
     local, glob, stats = select_findings_sections(fn, findings, 200)
-    assert any("192.0.2.1" in x for x in glob)
+    assert any("198.18.2.1" in x for x in glob)
     assert stats["critical_used"] >= 1
 
 
@@ -601,7 +601,7 @@ def test_verdict_yara_plus_c2_is_malicious():
     summaries = {"0x1": _summary("0x1", False)}
     findings = [
         Finding(source="yara", kind="rule", value="Malware.X"),
-        Finding(source="floss", kind="string", value="http://192.0.2.1:4444/gate.php"),
+        Finding(source="floss", kind="string", value="http://198.18.2.1:4444/gate.php"),
     ]
     v = compute_verdict(fns, findings, summaries)
     assert v["verdict"] == "malicious"
@@ -612,7 +612,7 @@ def test_verdict_needs_review_on_c2_string():
     fns = [_fn("0x1", "code")]
     summaries = {"0x1": _summary("0x1", False)}
     v = compute_verdict(fns, [Finding(source="floss", kind="string",
-                                     value="http://192.0.2.1:4444/gate.php")], summaries)
+                                     value="http://198.18.2.1:4444/gate.php")], summaries)
     assert v["verdict"] == "needs_review"
 
 
@@ -620,7 +620,7 @@ def test_fail_closed_overrides_benign_on_critical():
     fn = _fn("0x1", "code")
     s = _summary("0x1", False)
     findings = [Finding(source="floss", kind="string",
-                        value="http://192.0.2.1:4444/gate.php", address=None)]
+                        value="http://198.18.2.1:4444/gate.php", address=None)]
     out = apply_fail_closed(s, fn, findings)
     assert out.suspicious is None
     assert out.fail_closed is True
@@ -683,9 +683,9 @@ def test_must_include_by_address():
 
 
 def test_must_include_by_value_in_code():
-    fn = _fn("0x401000", 'const char *u = "http://192.0.2.1:4444/gate.php";')
+    fn = _fn("0x401000", 'const char *u = "http://198.18.2.1:4444/gate.php";')
     f = Finding(source="floss", kind="string",
-                value="http://192.0.2.1:4444/gate.php", address=None)
+                value="http://198.18.2.1:4444/gate.php", address=None)
     assert must_include_offsets([fn], [f]) == {"0x401000"}
 
 
@@ -716,9 +716,9 @@ def test_select_with_reasons_includes_must_below_priority():
 
 
 def test_analyze_must_include_low_priority_payload():
-    fn = _fn("0x401000", 'const char *u = "http://192.0.2.1:4444/gate.php";', priority=0)
+    fn = _fn("0x401000", 'const char *u = "http://198.18.2.1:4444/gate.php";', priority=0)
     findings = [Finding(source="floss", kind="string",
-                        value="http://192.0.2.1:4444/gate.php", address=None)]
+                        value="http://198.18.2.1:4444/gate.php", address=None)]
     res = analyze([fn], findings, FakeClient(), budget_tokens=1000, min_priority=1)
     assert "0x401000" in res.summaries
     assert res.must_include == ["0x401000"]
@@ -733,7 +733,7 @@ def test_analyze_without_critical_still_skips_low_priority():
 
 
 # --- Ghidra string xref (fn.iocs) -> must-include ---
-C2 = "http://192.0.2.1:4444/gate.php"
+C2 = "http://198.18.2.1:4444/gate.php"
 
 
 def _fn_with_iocs(offset, code="int f(void){return 1;}", iocs=(), **kw):
@@ -778,13 +778,13 @@ def test_must_include_by_ghidra_ioc_when_code_does_not_contain_the_string():
 
 
 def test_ioc_match_is_case_insensitive_and_accepts_value_inside_longer_ioc():
-    fn = _fn_with_iocs("0x1", iocs=["HTTP://192.0.2.1:4444/GATE.PHP?id=7"])
+    fn = _fn_with_iocs("0x1", iocs=["HTTP://198.18.2.1:4444/GATE.PHP?id=7"])
     f = Finding(source="floss", kind="url", value=C2, address=None)  # value is inside the IoC
     assert must_include_offsets([fn], [f]) == {"0x1"}
 
 
 def test_ioc_match_does_not_use_reverse_containment_or_unrelated_iocs():
-    fn = _fn_with_iocs("0x1", iocs=["http://192.0.2.1"])  # only a part of the finding
+    fn = _fn_with_iocs("0x1", iocs=["http://198.18.2.1"])  # only a part of the finding
     f = Finding(source="floss", kind="url", value=C2, address=None)
     assert must_include_offsets([fn], [f]) == set()
     assert must_include_offsets([_fn_with_iocs("0x2", iocs=["http://other.example/x"])], [f]) == set()
@@ -838,17 +838,17 @@ def test_analyze_without_ioc_link_still_skips_the_same_function():
 
 def test_must_include_by_iocs():
     fn = _fn("0x1", "int f(){return 1;}")
-    fn.iocs = ["http://192.0.2.1:4444/gate.php"]
+    fn.iocs = ["http://198.18.2.1:4444/gate.php"]
     f = Finding(source="floss", kind="url",
-                value="http://192.0.2.1:4444/gate.php", address=None)
+                value="http://198.18.2.1:4444/gate.php", address=None)
     assert must_include_offsets([fn], [f]) == {"0x1"}
 
 
 def test_analyze_must_include_by_iocs():
     fn = _fn("0x1", "int f(){return 1;}", priority=0)
-    fn.iocs = ["http://192.0.2.1:4444/gate.php"]
+    fn.iocs = ["http://198.18.2.1:4444/gate.php"]
     findings = [Finding(source="floss", kind="url",
-                        value="http://192.0.2.1:4444/gate.php", address=None)]
+                        value="http://198.18.2.1:4444/gate.php", address=None)]
     res = analyze([fn], findings, FakeClient(), budget_tokens=1000, min_priority=1)
     assert "0x1" in res.summaries
     assert res.must_include == ["0x1"]
@@ -939,17 +939,17 @@ def test_verdict_dedupes_capa_medium():
 
 def test_findings_for_treats_empty_address_as_global():
     fn = _fn("0x401000", "code")
-    f = Finding(source="floss", kind="url", value="http://198.51.100.7/x", address="")
+    f = Finding(source="floss", kind="url", value="http://198.18.100.7/x", address="")
     assert findings_for(fn, [f]) == [f]
     ctx, stats = build_function_context(fn, [], [f], 1000)
     assert stats["findings_total"] == 1
-    assert "198.51.100.7" in ctx
+    assert "198.18.100.7" in ctx
 
 
 def test_fail_closed_empty_address_critical():
     fn = _fn("0x401000", "code")
     findings = [Finding(source="floss", kind="url",
-                        value="http://198.51.100.7/x", address="")]
+                        value="http://198.18.100.7/x", address="")]
     out = apply_fail_closed(_summary("0x401000", False), fn, findings)
     assert out.suspicious is None
     assert out.fail_closed is True
