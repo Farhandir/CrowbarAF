@@ -368,8 +368,9 @@ export CROWBAR_LLM_MAX_WORKERS=8           # per-level LLM parallelism
 export CROWBAR_LLM_MAX_RETRIES=5           # retry 429/502/503/504 (honors Retry-After, else backoff)
 export CROWBAR_LLM_TIMEOUT=300             # per-request socket timeout (s); hung requests are retried
 # Token controls: 1 = legacy one-call-per-function
-# 4 = group up to four functions per call (shared evidence/system prompt)
-export CROWBAR_LLM_BATCH_SIZE=4
+# 10 = group up to ten functions per call (shared evidence/system prompt); recommended,
+# about half the calls of 4 with the same verdicts (results/real-malware-study.md 5.9-5.10)
+export CROWBAR_LLM_BATCH_SIZE=10
 export CROWBAR_LLM_SINGLE_PASS=1           # one prompt when it fits
 export CROWBAR_LLM_SINGLE_PASS_MAX=40      # only for small samples
 export CROWBAR_LLM_MIN_SUSPICIOUS=3        # Policy C v2 LLM-only threshold
