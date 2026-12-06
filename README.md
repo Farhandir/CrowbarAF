@@ -368,19 +368,20 @@ export CROWBAR_LLM_MAX_WORKERS=8           # per-level LLM parallelism
 export CROWBAR_LLM_MAX_RETRIES=5           # retry 429/502/503/504 (honors Retry-After, else backoff)
 export CROWBAR_LLM_TIMEOUT=300             # per-request socket timeout (s); hung requests are retried
 # Token controls: 1 = legacy one-call-per-function
-# 4 = group up to four functions per call (shared evidence/system prompt)
-export CROWBAR_LLM_BATCH_SIZE=4
+# 10 = group up to ten functions per call (shared evidence/system prompt); recommended,
+# about half the calls of 4 with the same verdicts (results/real-malware-study.md 5.9-5.10)
+export CROWBAR_LLM_BATCH_SIZE=10
 export CROWBAR_LLM_SINGLE_PASS=1           # one prompt when it fits
 export CROWBAR_LLM_SINGLE_PASS_MAX=40      # only for small samples
 export CROWBAR_LLM_MIN_SUSPICIOUS=3        # Policy C v2 LLM-only threshold
 export CROWBAR_LLM_MIN_BEHAVIORS=3        # canonical behavior classes
 export CROWBAR_LLM_MIN_ANALYZED=20        # LLM-only malicious needs this many analyzed functions
-export CROWBAR_LLM_C2_TRIAGE=1            # advisory C2 candidate triage (one call; never changes the verdict)
+export CROWBAR_LLM_C2_TRIAGE=0            # advisory C2 candidate triage, off by default; 1 = one LLM call, never changes the verdict
 export CROWBAR_LLM_MIN_COVERAGE=0.6
 export CROWBAR_TWO_SIGNAL_MALICIOUS=1      # 0 restores strict single-signal policy
 export CROWBAR_GHIDRA_TIMEOUT=1200        # seconds
 export CROWBAR_GHIDRA_MAXMEM=5g           # Ghidra JVM heap (-Xmx); empty = JVM default
-export CROWBAR_CAPA_TIMEOUT=600
+export CROWBAR_CAPA_TIMEOUT=3600
 export CROWBAR_FLOSS_TIMEOUT=600
 export CROWBAR_READELF_TIMEOUT=60
 export CROWBAR_SCRIPT_DEOBF=1           # static script deobfuscation (0 = off; nothing is executed)

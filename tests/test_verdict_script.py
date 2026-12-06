@@ -123,6 +123,7 @@ class _FakeClient:
 
 def test_script_route_runs_llm_c2_triage_lazily(monkeypatch):
     import llm_layer.nodes as ln
+    monkeypatch.setenv("CROWBAR_LLM_C2_TRIAGE", "1")
     fake = _FakeClient()
     monkeypatch.setattr(ln, "from_env", lambda: fake)
     out = run_reverser(_state("script", [COMBO, URL]))
@@ -135,6 +136,8 @@ def test_script_route_runs_llm_c2_triage_lazily(monkeypatch):
 def test_no_candidates_creates_no_client(monkeypatch):
     import llm_layer.nodes as ln
 
+    monkeypatch.setenv("CROWBAR_LLM_C2_TRIAGE", "1")
+
     def boom():
         raise AssertionError("client must not be created")
     monkeypatch.setattr(ln, "from_env", boom)
@@ -143,6 +146,8 @@ def test_no_candidates_creates_no_client(monkeypatch):
 
 def test_client_failure_keeps_deterministic_labels(monkeypatch):
     import llm_layer.nodes as ln
+
+    monkeypatch.setenv("CROWBAR_LLM_C2_TRIAGE", "1")
 
     def fail():
         raise RuntimeError("no key")
