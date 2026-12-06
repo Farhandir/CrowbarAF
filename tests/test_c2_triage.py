@@ -251,9 +251,10 @@ def test_run_reverser_adds_only_c2_review(monkeypatch):
     assert base_on == base_off
 
 
-def test_known_infrastructure_label_does_not_remove_c2_signal():
+def test_known_infrastructure_label_does_not_remove_c2_signal(monkeypatch):
     from llm_layer.nodes import run_reverser
 
+    monkeypatch.setenv("CROWBAR_LLM_C2_TRIAGE", "1")
     out = run_reverser(_state_with_c2(), client=_RoutedClient("known_infrastructure"))
     verdict = out["verdict"]
     # A domain-name URL is the medium "url" signal; the advisory label never removes it.

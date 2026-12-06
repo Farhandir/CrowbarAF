@@ -375,12 +375,12 @@ export CROWBAR_LLM_SINGLE_PASS_MAX=40      # only for small samples
 export CROWBAR_LLM_MIN_SUSPICIOUS=3        # Policy C v2 LLM-only threshold
 export CROWBAR_LLM_MIN_BEHAVIORS=3        # canonical behavior classes
 export CROWBAR_LLM_MIN_ANALYZED=20        # LLM-only malicious needs this many analyzed functions
-export CROWBAR_LLM_C2_TRIAGE=1            # advisory C2 candidate triage (one call; never changes the verdict)
+export CROWBAR_LLM_C2_TRIAGE=0            # advisory C2 candidate triage, off by default; 1 = one LLM call, never changes the verdict
 export CROWBAR_LLM_MIN_COVERAGE=0.6
 export CROWBAR_TWO_SIGNAL_MALICIOUS=1      # 0 restores strict single-signal policy
 export CROWBAR_GHIDRA_TIMEOUT=1200        # seconds
 export CROWBAR_GHIDRA_MAXMEM=5g           # Ghidra JVM heap (-Xmx); empty = JVM default
-export CROWBAR_CAPA_TIMEOUT=600
+export CROWBAR_CAPA_TIMEOUT=3600
 export CROWBAR_FLOSS_TIMEOUT=600
 export CROWBAR_READELF_TIMEOUT=60
 export CROWBAR_SCRIPT_DEOBF=1           # static script deobfuscation (0 = off; nothing is executed)

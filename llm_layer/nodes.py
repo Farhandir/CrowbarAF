@@ -21,9 +21,10 @@ logger = logging.getLogger(__name__)
 
 
 def _c2_triage_enabled() -> bool:
-    """Advisory C2 triage is on by default; CROWBAR_LLM_C2_TRIAGE=0 disables it."""
-    return os.getenv("CROWBAR_LLM_C2_TRIAGE", "1").strip().lower() not in (
-        "0", "false", "no", "off")
+    """Advisory C2 triage is off by default (it would send sample URL/IP candidates to the LLM);
+    CROWBAR_LLM_C2_TRIAGE=1 enables it."""
+    return os.getenv("CROWBAR_LLM_C2_TRIAGE", "").strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 def _anonymize_enabled() -> bool:
