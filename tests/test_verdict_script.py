@@ -225,12 +225,15 @@ def test_appended_data_alone_is_not_evidence():
     assert v["verdict"] == "unknown"
     assert v["counts"]["signals"] == []
     assert v["counts"]["medium_findings"] == 0
+    assert any("appended after the script" in r for r in v["unknown_reasons"])
+    assert any("appended data" in a for a in v["next_actions"])
 
 
 def test_appended_data_never_counts_as_a_second_signal():
     v = compute_verdict([], [COMBO, APPENDED_DATA], {})
     assert v["verdict"] == "needs_review"
     assert v["counts"]["signals"] == ["script"]
+    assert any("appended after the script" in r for r in v["reasons"])
 
 
 # --------------------------------------------------------------------------- #

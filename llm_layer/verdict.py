@@ -77,6 +77,8 @@ C2_SOURCES = ("floss", "ioc", "script")
 SCRIPT_SIGNAL_KINDS = {"combo", "deobf_combo", "embedded_pe", "lnk_deception"}
 # Encrypted blob the script carries: explains an "unknown", never counts as evidence.
 ENCRYPTED_PAYLOAD_KIND = "encrypted_payload"
+# Opaque data after a clean script prefix (S-13): explains the layout, never evidence.
+APPENDED_DATA_KIND = "appended_data"
 # Script samples have no decompiled functions; an "unknown" means the static script findings
 # were inconclusive (for example obfuscation that static deobfuscation could not open).
 SCRIPT_INCONCLUSIVE_REASON = "script sample: static script findings inconclusive (no decompilable code)"
@@ -674,6 +676,15 @@ def compute_verdict(
                 "analyzed statically (not counted as evidence)")
         (unknown_reasons if verdict == UNKNOWN else reasons).append(note)
         next_actions.append("recover the container payload or analyze it dynamically in a sandbox")
+    # Non-text data appended after a clean script prefix (S-13): only the prefix was analyzed.
+    appended = [f for f in _unique_findings(findings)
+                if (f.source or "").lower() == "script"
+                and (f.kind or "").lower() == APPENDED_DATA_KIND]
+    if appended:
+        note = (f"{len(appended)} block(s) of non-text data appended after the script were not "
+                "analyzed (not counted as evidence)")
+        (unknown_reasons if verdict == UNKNOWN else reasons).append(note)
+        next_actions.append("carve and inspect the appended data after the script")
 
     if verdict == UNKNOWN:
         if packed:
