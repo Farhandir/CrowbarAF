@@ -1,4 +1,4 @@
-"""Token-based C2 detection and the strict LLM-only high-confidence tier."""
+"""Token-based C2 detection and the LLM high-confidence tier (review only, never malicious)."""
 from __future__ import annotations
 
 import pytest
@@ -131,7 +131,7 @@ def test_llm_only_tier_small_surface_stays_needs_review(policy):
     )
 
 
-def test_llm_only_tier_with_enough_analyzed_functions_is_malicious(policy):
+def test_llm_only_tier_with_enough_analyzed_functions_is_review(policy):
     summaries = {
         f"0x{i}": _summary(f"0x{i}", i <= 3, "persist, network and file activity")
         for i in range(1, 26)
@@ -140,7 +140,7 @@ def test_llm_only_tier_with_enough_analyzed_functions_is_malicious(policy):
     assert result["coverage"]["analyzed"] == 25
     assert result["counts"]["behavior_classes"] >= 3
     assert result["counts"]["llm_high_confidence"] is True
-    assert result["verdict"] == "malicious"
+    assert result["verdict"] == "needs_review"
 
 
 def test_llm_only_tier_free_text_behaviors_do_not_inflate_classes(policy):
