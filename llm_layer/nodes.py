@@ -235,6 +235,9 @@ def run_reverser(state, client=None, budget_tokens: int = 6000) -> dict:
     truncated = getattr(client, "truncated_calls", 0)
     if isinstance(truncated, int) and truncated:
         verdict["llm_truncated_calls"] = truncated
+    retries = getattr(client, "http_retries", None)
+    if isinstance(retries, int):
+        verdict["llm_http_retries"] = retries  # measurement only, not evidence
     # Advisory only: the labels are reported, never fed back into the verdict.
     verdict["c2_review"] = _c2_review(findings, c2_functions, client)
     return {"source_code": updated, "intent_analysis": intent, "verdict": verdict}

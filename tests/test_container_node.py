@@ -529,3 +529,19 @@ def test_partial_extraction_is_a_note_finding_not_a_tool_error(tmp_path, monkeyp
     review = report.build(rep_state)["analyst_summary"]["review_first"]
     assert any("Container only partially extracted (partial extraction: 1 of 900 entries)" in line
                for line in review)
+
+
+def test_container_records_per_member_tool_metrics(tmp_path, monkeypatch):
+    path = tmp_path / "installer.exe"
+    path.write_bytes(b"MZ installer")
+    tools = FakeTools()
+    tools.capa_error = "capa did not finish within 1 seconds (timeout)"
+    specs = [_spec("app.exe", b"MZ app", "pe", entropy=6.0)]
+    tools.install(monkeypatch, _extractor(specs))
+    monkeypatch.setattr(nodes, "list_container", lambda file_path: _listing())
+
+    out = nodes.container_node(_state(path))
+    pairs = {(m["tool"], m["target"]): m for m in out["tool_metrics"]}
+    assert {("container_extract", "main"), ("yara", "app.exe"), ("floss", "app.exe"),
+            ("capa", "app.exe"), ("ghidra", "app.exe")} <= set(pairs)
+    assert pairs[("capa", "app.exe")]["status"] == "timeout"

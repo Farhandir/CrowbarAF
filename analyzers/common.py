@@ -6,11 +6,122 @@ import os
 import resource
 import signal
 import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
 
 
 def _unique(items: list[str]) -> list[str]:
     """Deduplicates while preserving order."""
     return list(dict.fromkeys(items))
+
+
+# --------------------------------------------------------------------------- #
+# Tool metrics: wall time and sampled peak memory per tool call (measurement only)
+# --------------------------------------------------------------------------- #
+RSS_SAMPLE_INTERVAL_S = 0.5
+_CURRENT_METRIC: ContextVar[dict[str, Any] | None] = ContextVar("crowbar_tool_metric", default=None)
+
+
+@contextmanager
+def measure(tool: str, target: str, sink: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Times a tool call and appends one record to ``sink``.
+
+    Record: ``tool``, ``target`` (``"main"`` or a container member name), ``secs`` (wall
+    time), ``peak_rss_mb`` (highest sampled RSS of the tool's process group across the
+    subprocesses started inside the block; ``None`` for in-process tools or when /proc is
+    unavailable), ``subprocesses`` and ``status`` (``ok``; the caller may set ``error`` or
+    ``timeout``; ``exception`` if the block raised). Sampling every
+    ``RSS_SAMPLE_INTERVAL_S`` can miss very short spikes.
+    """
+    record: dict[str, Any] = {
+        "tool": tool, "target": target, "secs": None, "peak_rss_mb": None,
+        "subprocesses": 0, "status": "ok",
+    }
+    token = _CURRENT_METRIC.set(record)
+    start = time.monotonic()
+    try:
+        yield record
+    except BaseException:
+        record["status"] = "exception"
+        raise
+    finally:
+        record["secs"] = round(time.monotonic() - start, 2)
+        _CURRENT_METRIC.reset(token)
+        sink.append(record)
+
+
+def status_from_errors(messages: list[str]) -> str:
+    """``ok`` without messages, ``timeout`` if any mentions a timeout, otherwise ``error``."""
+    if not messages:
+        return "ok"
+    return "timeout" if any("timeout" in str(m).lower() for m in messages) else "error"
+
+
+def _group_rss_bytes(pgid: int) -> int | None:
+    """Sum of the resident set sizes of all processes in group ``pgid`` (Linux /proc)."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    page = os.sysconf("SC_PAGE_SIZE")
+    total = 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as fh:
+                data = fh.read()
+            # Fields after "(comm)": state, ppid, pgrp, ... rss is field 24 (index 21 here).
+            fields = data[data.rfind(b")") + 2:].split()
+            if int(fields[2]) == pgid:
+                total += int(fields[21]) * page
+        except (OSError, ValueError, IndexError):
+            continue
+    return total
+
+
+class _RssSampler:
+    """Background thread that tracks the peak RSS of one process group."""
+
+    def __init__(self, pgid: int, interval: float = RSS_SAMPLE_INTERVAL_S) -> None:
+        self.pgid = pgid
+        self.interval = interval
+        self.peak: int | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _sample(self) -> None:
+        value = _group_rss_bytes(self.pgid)
+        if value is not None and (self.peak is None or value > self.peak):
+            self.peak = value
+
+    def _run(self) -> None:
+        while True:
+            self._sample()
+            if self._stop.wait(self.interval):
+                return
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+
+def _record_subprocess(sampler: _RssSampler | None) -> None:
+    record = _CURRENT_METRIC.get()
+    if record is None:
+        return
+    record["subprocesses"] += 1
+    if sampler is not None and sampler.peak is not None:
+        peak_mb = round(sampler.peak / (1024 * 1024), 1)
+        if record["peak_rss_mb"] is None or peak_mb > record["peak_rss_mb"]:
+            record["peak_rss_mb"] = peak_mb
 
 
 def _kill_group(pgid: int) -> None:
@@ -69,6 +180,10 @@ def run_process_group(
         start_new_session=True,
         **extra,
     )
+    # Only sample memory while a ``measure`` block is open (the group id is the pid).
+    sampler = _RssSampler(proc.pid) if _CURRENT_METRIC.get() is not None else None
+    if sampler is not None:
+        sampler.start()
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -76,5 +191,8 @@ def run_process_group(
         proc.communicate()
         raise
     finally:
+        if sampler is not None:
+            sampler.stop()
+        _record_subprocess(sampler)
         _kill_group(proc.pid)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)

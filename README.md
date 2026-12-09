@@ -221,6 +221,13 @@ Synthetic, harmless samples. Numbers are real; scale is not production malware.
 Full records, metrics and caveats:
 [`results/archive/README.md`](results/archive/README.md).
 
+**Run records.** Every state carries `tool_metrics` (wall time and sampled peak memory per
+tool call, per container member) and `sample.size_bytes`; these are measurements, never
+evidence. Start each evaluation run with
+`python scripts/run_manifest.py --out runs/<run>/manifest.json` to record the commit (or a
+code hash on copies without git), tool and rule versions, settings, prompt hashes and
+hardware; secret-looking variables are never written.
+
 ---
 
 ## Split VM / host usage (real malware)

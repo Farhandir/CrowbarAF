@@ -12,6 +12,15 @@ from nodes import _extract_dotnet_source, _find_main_pyc, unpack_dotnet_node, un
 from state import AgentState, DecompiledFunction, SampleInfo
 
 
+def _node(fn):
+    """Calls a node and drops its tool_metrics (measurement only, checked in test_tool_metrics)."""
+    def call(state):
+        out = fn(state)
+        out.pop("tool_metrics", None)
+        return out
+    return call
+
+
 def _state(path, route: str) -> AgentState:
     return AgentState(file_path=str(path), sample=SampleInfo(route=route))
 
@@ -296,7 +305,7 @@ class TestDeepInspectionDotnet:
         monkeypatch.setattr(nodes, "run_ghidra", boom)
         state = self._dotnet_state(tmp_path / "a.exe", ghidra_hints=[{"offset": "0x1", "rule": "r"}])
 
-        out = nodes.deep_inspection_node(state)
+        out = _node(nodes.deep_inspection_node)(state)
 
         assert out == {"source_code": expected}
         assert captured == {"path": state.file_path, "hints": state.ghidra_hints, "findings": state.findings}
@@ -311,7 +320,7 @@ class TestDeepInspectionDotnet:
 
         monkeypatch.setattr(nodes, "run_ghidra", boom)
 
-        [func] = nodes.deep_inspection_node(self._dotnet_state(tmp_path / "a.exe"))["source_code"]
+        [func] = _node(nodes.deep_inspection_node)(self._dotnet_state(tmp_path / "a.exe"))["source_code"]
 
         assert (func.name, func.priority, func.c_code) == ("dotnet_source", 10, "class Program { }\n")
         assert func.decompile_warnings == ["dotnet: per-method split unavailable; whole-assembly source"]
@@ -333,7 +342,7 @@ class TestDeepInspectionDotnet:
             floss_hints=[{"value": "decoded"}],
         )
 
-        out = nodes.deep_inspection_node(state)
+        out = _node(nodes.deep_inspection_node)(state)
 
         assert out["route_flag"] == "native"
         assert [func.offset for func in out["source_code"]] == ["0x1"]
@@ -357,7 +366,7 @@ class TestDeepInspectionDotnet:
         monkeypatch.setattr(nodes, "run_ghidra", fake_ghidra)
         state = self._dotnet_state(tmp_path / "a.exe", tool_errors=["existing"])
 
-        out = nodes.deep_inspection_node(state)
+        out = _node(nodes.deep_inspection_node)(state)
 
         assert out["tool_errors"] == [
             "existing",
@@ -376,7 +385,7 @@ class TestDeepInspectionDotnet:
         monkeypatch.setattr(nodes, "_extract_dotnet_source", boom)
         monkeypatch.setattr(nodes, "run_ghidra", boom)
 
-        assert nodes.deep_inspection_node(self._dotnet_state(tmp_path / "a.exe")) == {}
+        assert _node(nodes.deep_inspection_node)(self._dotnet_state(tmp_path / "a.exe")) == {}
 
     def test_existing_source_code_is_not_overwritten(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("CROWBAR_TOOL_PROFILE", "deep")
@@ -392,7 +401,7 @@ class TestDeepInspectionDotnet:
             source_code=[DecompiledFunction(offset="", c_code="print(1)")],
         )
 
-        assert nodes.deep_inspection_node(state) == {}
+        assert _node(nodes.deep_inspection_node)(state) == {}
 
 
 class TestNativeFallbackReachesGhidra:
@@ -404,5 +413,5 @@ class TestNativeFallbackReachesGhidra:
 
         called = []
         monkeypatch.setattr(nodes, "run_ghidra", lambda *a, **k: called.append(1) or [])
-        nodes.deep_inspection_node(state)
+        _node(nodes.deep_inspection_node)(state)
         assert called == [1]
