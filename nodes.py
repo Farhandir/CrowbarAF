@@ -88,7 +88,7 @@ from analyzers.capa_floss import (
     run_floss_with_hints,
     summarize_capa,
 )
-from analyzers.common import _unique
+from analyzers.common import _unique, measure, status_from_errors
 from analyzers.container import (
     PARTIAL_EXTRACTION_KIND,
     Member,
@@ -161,6 +161,20 @@ TOOL_PROFILES = ("core", "deep")
 DEFAULT_TOOL_PROFILE = "deep"
 
 
+def _with_metrics(state: AgentState, out: dict[str, Any], metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    """Appends this node's tool metrics to ``out`` (measurement only, never evidence)."""
+    if metrics:
+        out["tool_metrics"] = list(state.tool_metrics) + metrics
+    return out
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def get_tool_profile() -> str:
     """Reads ``CROWBAR_TOOL_PROFILE`` (on every call): ``"core"`` | ``"deep"``.
 
@@ -219,10 +233,16 @@ def entry_node(state: AgentState) -> dict[str, Any]:
     """Performs the SHA-256 + DIE + YARA pre-scan; sets ``sample`` and ``route_flag``."""
     logger.info("[entry_node] %s", state.file_path)
 
+    metrics: list[dict[str, Any]] = []
     sha256 = compute_sha256(state.file_path)
-    die_info = run_die(state.file_path)  # {} if the tool is missing/an error occurs
+    with measure("die", "main", metrics) as m:
+        die_info = run_die(state.file_path)  # {} if the tool is missing/an error occurs
+        if not die_info:
+            m["status"] = "error"
     yara_errors: list[str] = []
-    yara_results = run_yara(state.file_path, errors=yara_errors)  # [] if no rules/library
+    with measure("yara", "main", metrics) as m:
+        yara_results = run_yara(state.file_path, errors=yara_errors)  # [] if no rules/library
+        m["status"] = status_from_errors(yara_errors)
 
     # Script samples are recognized up front so they never reach the binary tools
     # (capa/FLOSS/pefile in static_feature_node or Ghidra in deep_inspection_node).
@@ -242,6 +262,7 @@ def entry_node(state: AgentState) -> dict[str, Any]:
             "arch": header_arch(state.file_path) or die_info.get("arch", state.sample.arch),
             "packer": die_info.get("packer", state.sample.packer),
             "route": route,
+            "size_bytes": _file_size(state.file_path) or state.sample.size_bytes,
         }
     )
 
@@ -254,7 +275,7 @@ def entry_node(state: AgentState) -> dict[str, Any]:
     }
     if yara_errors:
         result["tool_errors"] = list(state.tool_errors) + yara_errors
-    return result
+    return _with_metrics(state, result, metrics)
 
 
 # --------------------------------------------------------------------------- #
@@ -289,17 +310,19 @@ def script_analysis_node(state: AgentState) -> dict[str, Any]:
         logger.warning("[script_analysis_node] script type unknown for %s", state.file_path)
         return {}
 
-    findings = analyze_script_file(state.file_path, script_type)  # source="script"
+    metrics: list[dict[str, Any]] = []
+    with measure("script", "main", metrics):
+        findings = analyze_script_file(state.file_path, script_type)  # source="script"
     logger.info("[script_analysis_node] type=%s findings=%d", script_type, len(findings))
 
     # Domains and combos stay findings-only; URL/IP values feed ioc_extractor_node.
     script_iocs = [f.value for f in findings if f.kind in ("url", "ip")]
     extracted_strings = _unique([*state.extracted_strings, *script_iocs])
 
-    return {
+    return _with_metrics(state, {
         "findings": finalize_findings(merge_findings(state.findings, findings), state.file_path, set()),
         "extracted_strings": extracted_strings,
-    }
+    }, metrics)
 
 
 # --------------------------------------------------------------------------- #
@@ -352,6 +375,15 @@ def unpack_native_node(state: AgentState) -> dict[str, Any]:
     if "upx" not in state.sample.packer.lower():
         return {}
 
+    metrics: list[dict[str, Any]] = []
+    with measure("upx", "main", metrics) as m:
+        out = _unpack_upx(state)
+        if not out:
+            m["status"] = "error"
+    return _with_metrics(state, out, metrics)
+
+
+def _unpack_upx(state: AgentState) -> dict[str, Any]:
     unpacked_path = state.file_path + UNPACKED_SUFFIX
     if _run_upx_unpack(state.file_path, unpacked_path):
         logger.info("[unpack_native_node] UPX unpacked: %s", unpacked_path)
@@ -389,35 +421,42 @@ def static_feature_node(state: AgentState) -> dict[str, Any]:
     profile = get_tool_profile()
     logger.info("[static_feature_node] profile=%s", profile)
 
+    metrics: list[dict[str, Any]] = []
     if profile == "core":
         # Quick scan: heavy tools (FLOSS, capa) are not run at all; treat as empty results.
         floss_iocs, floss_hints = [], []
         capabilities, ghidra_hints = {}, []
     else:
-        floss_iocs, floss_hints = run_floss_with_hints(state.file_path)  # on error: ([], [])
+        with measure("floss", "main", metrics):
+            floss_iocs, floss_hints = run_floss_with_hints(state.file_path)  # on error: ([], [])
         # On error/timeout: ({"error": ...}, [])
-        capabilities, ghidra_hints = run_capa(state.file_path)
+        with measure("capa", "main", metrics) as m:
+            capabilities, ghidra_hints = run_capa(state.file_path)
+            m["status"] = status_from_errors(
+                [capabilities["error"]] if isinstance(capabilities, dict) and capabilities.get("error") else []
+            )
         capabilities, ghidra_hints = _filter_trivial_capa(capabilities, ghidra_hints)
 
-    # The raw import list does NOT go into findings (noise); it is used only for combo matching and imphash.
-    imports = extract_imports(state.file_path)  # PE: pefile, ELF: readelf; otherwise []
-    imphash = compute_imphash(state.file_path, imports)  # PE: pefile imphash, ELF: MD5(imports); else ""
-    tlsh_hash = compute_tlsh(state.file_path)  # library missing / file < 50 bytes -> ""
-    entropy = section_entropy(state.file_path)  # PE: pefile, ELF: readelf -S; otherwise {}
-    entropy_source = "elf_entropy" if is_elf(state.file_path) else "pefile_entropy"
-    combos = match_import_combos(imports)
+    with measure("pe_static", "main", metrics):
+        # The raw import list does NOT go into findings (noise); it is used only for combo matching and imphash.
+        imports = extract_imports(state.file_path)  # PE: pefile, ELF: readelf; otherwise []
+        imphash = compute_imphash(state.file_path, imports)  # PE: pefile imphash, ELF: MD5(imports); else ""
+        tlsh_hash = compute_tlsh(state.file_path)  # library missing / file < 50 bytes -> ""
+        entropy = section_entropy(state.file_path)  # PE: pefile, ELF: readelf -S; otherwise {}
+        entropy_source = "elf_entropy" if is_elf(state.file_path) else "pefile_entropy"
+        combos = match_import_combos(imports)
 
-    # PE metadata: the file is loaded once, and the same object is given to all three helpers
-    pe = _load_pe(state.file_path)
-    pe_metadata: list[Finding] = []
-    try:
-        pe_metadata = pe_metadata_findings(pe)
-        pe_metadata += encoded_overlay_findings(pe)
-    except Exception as exc:  # noqa: BLE001 - a metadata error must not bring down the rest of the analysis
-        logger.warning("[static_feature_node] could not read PE metadata: %s: %s", type(exc).__name__, exc)
-    finally:
-        if pe is not None:
-            pe.close()
+        # PE metadata: the file is loaded once, and the same object is given to all three helpers
+        pe = _load_pe(state.file_path)
+        pe_metadata: list[Finding] = []
+        try:
+            pe_metadata = pe_metadata_findings(pe)
+            pe_metadata += encoded_overlay_findings(pe)
+        except Exception as exc:  # noqa: BLE001 - a metadata error must not bring down the rest of the analysis
+            logger.warning("[static_feature_node] could not read PE metadata: %s: %s", type(exc).__name__, exc)
+        finally:
+            if pe is not None:
+                pe.close()
 
     # Add to existing values, deduplicate
     extracted_strings = _unique([*state.extracted_strings, *floss_iocs])
@@ -450,7 +489,7 @@ def static_feature_node(state: AgentState) -> dict[str, Any]:
     capa_error = capabilities.get("error") if isinstance(capabilities, dict) else None
     if capa_error:
         result["tool_errors"] = list(state.tool_errors) + [f"capa: {capa_error}"]
-    return result
+    return _with_metrics(state, result, metrics)
 
 
 def _syscall_findings(result):
@@ -486,13 +525,20 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
     if get_tool_profile() == "core":
         logger.info("[deep_inspection_node] skipped (%s=core: Ghidra is not run)", TOOL_PROFILE_ENV)
         return {}
+    metrics: list[dict[str, Any]] = []
+    return _with_metrics(state, _deep_inspection(state, metrics), metrics)
 
+
+def _deep_inspection(state: AgentState, metrics: list[dict[str, Any]]) -> dict[str, Any]:
     if state.route_flag == "dotnet" and not state.source_code:
-        funcs = build_dotnet_functions(state.file_path, state.ghidra_hints, state.findings)
+        with measure("dotnet", "main", metrics) as m:
+            funcs = build_dotnet_functions(state.file_path, state.ghidra_hints, state.findings)
+            code = "" if funcs else _extract_dotnet_source(state.file_path)
+            if not funcs and not code.strip():
+                m["status"] = "error"
         if funcs:
             return {"source_code": funcs}
 
-        code = _extract_dotnet_source(state.file_path)
         if code.strip():
             func = DecompiledFunction(
                 offset="",
@@ -506,9 +552,11 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
         logger.warning("[deep_inspection_node] .NET source unavailable; native Ghidra fallback")
         ghidra_errors: list[str] = []
         stats: dict[str, Any] = {}
-        result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
-                            decoded_hints=list(getattr(state, "floss_hints", []) or []),
-                            errors=ghidra_errors, stats=stats)
+        with measure("ghidra", "main", metrics) as m:
+            result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
+                                decoded_hints=list(getattr(state, "floss_hints", []) or []),
+                                errors=ghidra_errors, stats=stats)
+            m["status"] = status_from_errors(ghidra_errors)
         out: dict[str, Any] = {"source_code": result, "route_flag": "native"}
         if stats.get("program_functions", 0) > 0:
             out["program_functions"] = stats["program_functions"]
@@ -533,9 +581,11 @@ def deep_inspection_node(state: AgentState) -> dict[str, Any]:
 
     ghidra_errors = []
     stats: dict[str, Any] = {}
-    result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
-                        decoded_hints=list(getattr(state, "floss_hints", []) or []),
-                        errors=ghidra_errors, stats=stats)
+    with measure("ghidra", "main", metrics) as m:
+        result = run_ghidra(state.file_path, state.ghidra_hints, state.findings,
+                            decoded_hints=list(getattr(state, "floss_hints", []) or []),
+                            errors=ghidra_errors, stats=stats)
+        m["status"] = status_from_errors(ghidra_errors)
     out = {"source_code": result}
     if stats.get("program_functions", 0) > 0:
         out["program_functions"] = stats["program_functions"]
@@ -614,7 +664,9 @@ def _member_note(member: Member, analyzed_names: set[str], encrypted_names: set[
     return "data"
 
 
-def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]) -> None:
+def _analyze_container(
+    state: AgentState, out: dict[str, Any], errors: list[str], metrics: list[dict[str, Any]]
+) -> None:
     """Fills ``out`` with member findings/functions; returns early for non-container samples."""
     if get_tool_profile() == "core" or state.route_flag != "native":
         return
@@ -631,9 +683,11 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         extract_notes: list[str] = []
-        members, extract_errors = extract_container(
-            state.file_path, os.path.join(tmpdir, "members"), listing, notes=extract_notes
-        )
+        with measure("container_extract", "main", metrics) as m:
+            members, extract_errors = extract_container(
+                state.file_path, os.path.join(tmpdir, "members"), listing, notes=extract_notes
+            )
+            m["status"] = status_from_errors(extract_errors)
         errors.extend(extract_errors)
 
         analyzed = select_members(members, CONTAINER_MAX_ANALYZED)
@@ -651,15 +705,22 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
             if member.kind not in ("pe", "elf"):
                 continue
             yara_errors: list[str] = []
-            matches = run_yara(member.path, errors=yara_errors)
+            with measure("yara", member.name, metrics) as m:
+                matches = run_yara(member.path, errors=yara_errors)
+                m["status"] = status_from_errors(yara_errors)
             errors.extend(_member_tool_error("yara", member.name, m) for m in yara_errors)
             member_findings.extend(finalize_findings(
                 _attribute_member_findings(yara_findings(matches), member.name), member.path
             ))
 
         for member in analyzed:
-            floss_iocs, floss_hints = run_floss_with_hints(member.path)
-            capabilities, capa_hints = run_capa(member.path)
+            with measure("floss", member.name, metrics):
+                floss_iocs, floss_hints = run_floss_with_hints(member.path)
+            with measure("capa", member.name, metrics) as m:
+                capabilities, capa_hints = run_capa(member.path)
+                m["status"] = status_from_errors(
+                    [capabilities["error"]] if isinstance(capabilities, dict) and capabilities.get("error") else []
+                )
             capabilities, capa_hints = _filter_trivial_capa(capabilities, capa_hints)
             imports = extract_imports(member.path)
             import_combos = match_import_combos(imports)
@@ -684,14 +745,16 @@ def _analyze_container(state: AgentState, out: dict[str, Any], errors: list[str]
 
             ghidra_errors: list[str] = []
             stats: dict[str, Any] = {}
-            functions = run_ghidra(
-                member.path,
-                capa_hints,
-                findings_for_member,
-                decoded_hints=floss_hints,
-                errors=ghidra_errors,
-                stats=stats,
-            )
+            with measure("ghidra", member.name, metrics) as m:
+                functions = run_ghidra(
+                    member.path,
+                    capa_hints,
+                    findings_for_member,
+                    decoded_hints=floss_hints,
+                    errors=ghidra_errors,
+                    stats=stats,
+                )
+                m["status"] = status_from_errors(ghidra_errors)
             member_program_functions += int(stats.get("program_functions", 0) or 0)
             if stats.get("author_symbols"):
                 author_symbols[member.name] = stats["author_symbols"]
@@ -767,14 +830,15 @@ def container_node(state: AgentState) -> dict[str, Any]:
     logger.info("[container_node]")
     out: dict[str, Any] = {}
     errors: list[str] = []
+    metrics: list[dict[str, Any]] = []
     try:
-        _analyze_container(state, out, errors)
+        _analyze_container(state, out, errors, metrics)
     except Exception as exc:  # noqa: BLE001 - an unexpected error must not bring down the analysis
         logger.warning("[container_node] unexpected error: %s: %s", type(exc).__name__, exc)
         errors.append(f"container: {type(exc).__name__}: {exc}")
     if errors:
         out["tool_errors"] = list(state.tool_errors) + errors
-    return out
+    return _with_metrics(state, out, metrics)
 
 
 # --------------------------------------------------------------------------- #

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -83,6 +84,9 @@ class LLMClient:
         self.json_mode_supported = json_mode_supported
         # Answers cut at the output limit (reasoning tokens count toward it).
         self.truncated_calls = 0
+        # Transport retries (rate limits, gateway errors, connection failures); measurement only.
+        self.http_retries = 0
+        self._retry_lock = threading.Lock()
 
     # --- shared ---
     def chat(self, messages: list[dict], json_mode: bool = True, temperature: float = 0.0,
@@ -162,6 +166,8 @@ class LLMClient:
                 wait = None
             if wait is None:
                 wait = self.backoff_base * (2 ** attempt) * (0.5 + random.random() / 2)
+            with self._retry_lock:
+                self.http_retries += 1
             self._sleep(min(wait, MAX_BACKOFF_SECONDS))
         raise RuntimeError("unreachable")  # pragma: no cover
 

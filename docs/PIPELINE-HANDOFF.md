@@ -153,8 +153,14 @@ Pipeline'ın ürettiği ve LLM katmanının tükettiği yapı:
     "file_type": "PE|ELF|...",
     "route": "python|dotnet|native|fast_track|script",
     "packer": "UPX|none|...",
-    "arch": "x86-64"
+    "arch": "x86-64",
+    "size_bytes": 156160
   },
+
+  "tool_metrics": [
+    {"tool": "capa", "target": "main", "secs": 5.23, "peak_rss_mb": 846.6,
+     "subprocesses": 1, "status": "ok"}
+  ],
 
   "findings": [
     {
@@ -192,6 +198,15 @@ Pipeline'ın ürettiği ve LLM katmanının tükettiği yapı:
 özet için `callees` kullanacak, (c) kanıtı `findings`'ten doğrulayacak,
 (d) decompile güvenini `decompile_warnings`'ten okuyacak.
 
+- **`tool_metrics`** (`AgentState`, varsayılan `[]`): yalnız ölçüm, asla kanıt değil. Her araç çağrısı için bir kayıt:
+  `tool` (die, yara, upx, floss, capa, pe_static, ghidra, dotnet, script, container_extract), `target` (`main` ya da
+  konteyner üyesi adı), `secs` (gerçek süre), `peak_rss_mb` (alt süreç grubunun yarım saniyede bir örneklenen en yüksek
+  RSS'i; süreç içi araçlarda `null`), `subprocesses`, `status` (`ok`/`error`/`timeout`/`exception`). Eski state'lerde alan
+  yoksa boş liste. `sample.size_bytes` orijinal dosyanın boyutudur (eski state'lerde `0`).
+- **Koşu manifestosu:** `scripts/run_manifest.py --out runs/<koşu>/manifest.json [--commit <sha>]` commit (ya da git
+  olmayan kopyada verilen commit + kodun `code_sha256`'sı), araç ve kural seti sürümleri/hash'leri, `CROWBAR_*` ayarları
+  (adında KEY/TOKEN/SECRET/PASS/AUTH geçenler yazılmaz, yalnız varlığı), model/sağlayıcı/sıcaklık, prompt hash'leri ve
+  donanımı yazar. LLM tarafında trace fonksiyon kayıtlarında `attempts`, kararda `llm_http_retries` ölçümdür.
 - **`tool_errors`** (`AgentState`, varsayılan `[]`): araç arızaları (`"capa: ..."`, `"yara: ..."`, `"ghidra: ..."`); ilgili aracın kanıtı eksiktir, karar fail-closed kalır, eski state JSON'larında alan yoksa boş liste kabul edilir.
 
 ---

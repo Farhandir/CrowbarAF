@@ -80,6 +80,7 @@ class SampleInfo(BaseModel):
     )
     packer: str = Field(default="unknown", description='UPX | none | ... ("unknown": detection failed).')
     arch: str = Field(default="unknown", description="x86 | x86-64 | arm64 | ...")
+    size_bytes: int = Field(default=0, description="Size of the original file in bytes (0: unknown).")
 
 
 class Finding(BaseModel):
@@ -149,6 +150,10 @@ class AgentState(BaseModel):
     # Analysis tool failures, e.g. "capa: ...", "yara: ...", "ghidra: ...";
     # evidence from that tool is missing.
     tool_errors: list[str] = Field(default_factory=list)
+
+    # Measurement only (never evidence): one record per tool call with tool, target
+    # ("main" or member name), secs, peak_rss_mb, subprocesses, status.
+    tool_metrics: list[dict[str, Any]] = Field(default_factory=list)
 
     # All deterministic findings (yara, capa, floss, entropy, import combo).
     # The LLM layer reads evidence directly from here.

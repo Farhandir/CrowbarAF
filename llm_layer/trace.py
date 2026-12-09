@@ -67,6 +67,7 @@ class Tracer:
             "finish_reason": getattr(res, "finish_reason", None),
             "duration_s": round(duration_s, 2),
             "json_ok": ctx_stats.get("json_ok"),
+            "attempts": ctx_stats.get("attempts"),
             "fail_closed": ctx_stats.get("fail_closed"),
             "summary": summary.summary,
             "suspicious": summary.suspicious,

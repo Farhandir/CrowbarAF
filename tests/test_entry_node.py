@@ -12,6 +12,15 @@ from nodes import _parse_die_report, compute_sha256, decide_route, entry_node, r
 from state import AgentState, SampleInfo
 
 
+def _node(fn):
+    """Calls a node and drops its tool_metrics (measurement only, checked in test_tool_metrics)."""
+    def call(state):
+        out = fn(state)
+        out.pop("tool_metrics", None)
+        return out
+    return call
+
+
 def _die(*values: dict, filetype: str = "PE64") -> dict:
     return {"detects": [{"filetype": filetype, "values": list(values)}]}
 
@@ -194,7 +203,7 @@ class TestUnpackNativeNode:
             raise AssertionError("upx must not be called")
 
         monkeypatch.setattr(nodes.subprocess, "run", boom)
-        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe", packer)) == {}
+        assert _node(nodes.unpack_native_node)(self._state(tmp_path / "a.exe", packer)) == {}
 
     @pytest.mark.parametrize("packer", ["UPX", "upx", "UPX(3.96)"])
     def test_upx_success_returns_unpacked_path(self, tmp_path, monkeypatch, packer: str) -> None:
@@ -209,7 +218,7 @@ class TestUnpackNativeNode:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         monkeypatch.setattr(nodes.subprocess, "run", fake_run)
-        out = nodes.unpack_native_node(self._state(src, packer))
+        out = _node(nodes.unpack_native_node)(self._state(src, packer))
 
         assert out == {"file_path": str(src) + ".unpacked"}
         cmd, kwargs = calls[0]
@@ -229,7 +238,7 @@ class TestUnpackNativeNode:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="CantUnpackException")
 
         monkeypatch.setattr(nodes.subprocess, "run", fake_run)
-        assert nodes.unpack_native_node(self._state(src, "UPX")) == {}
+        assert _node(nodes.unpack_native_node)(self._state(src, "UPX")) == {}
         assert seen["existed"] is False
         assert not stale.exists()
 
@@ -243,14 +252,14 @@ class TestUnpackNativeNode:
             return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="bad header")
 
         monkeypatch.setattr(nodes.subprocess, "run", fake_run)
-        assert nodes.unpack_native_node(self._state(src, "UPX")) == {}
+        assert _node(nodes.unpack_native_node)(self._state(src, "UPX")) == {}
         assert not (tmp_path / "a.exe.unpacked").exists()
 
     def test_exit_zero_but_no_output_file(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr(
             nodes.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         )
-        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe", "UPX")) == {}
+        assert _node(nodes.unpack_native_node)(self._state(tmp_path / "a.exe", "UPX")) == {}
 
     @pytest.mark.parametrize("exc", [FileNotFoundError("upx"), subprocess.TimeoutExpired("upx", 60), OSError("x")])
     def test_tool_errors_return_empty(self, tmp_path, monkeypatch, exc: Exception) -> None:
@@ -258,7 +267,7 @@ class TestUnpackNativeNode:
             raise exc
 
         monkeypatch.setattr(nodes.subprocess, "run", boom)
-        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe", "UPX")) == {}
+        assert _node(nodes.unpack_native_node)(self._state(tmp_path / "a.exe", "UPX")) == {}
 
 
 class TestHeaderArch:
@@ -333,7 +342,7 @@ class TestUnpackNativeNodeRepair:
         monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
         monkeypatch.setattr(nodes, "repair_upx_elf", repair_boom)
 
-        out = nodes.unpack_native_node(self._state(src))
+        out = _node(nodes.unpack_native_node)(self._state(src))
 
         assert out == {"file_path": str(src) + ".unpacked"}
         assert calls == [(str(src), str(src) + ".unpacked")]
@@ -355,7 +364,7 @@ class TestUnpackNativeNodeRepair:
         monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
         monkeypatch.setattr(nodes, "repair_upx_elf", fake_repair)
 
-        out = nodes.unpack_native_node(self._state(src))
+        out = _node(nodes.unpack_native_node)(self._state(src))
 
         assert out["file_path"] == str(src) + ".unpacked"
         finding = out["findings"][0]
@@ -375,7 +384,7 @@ class TestUnpackNativeNodeRepair:
         monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
         monkeypatch.setattr(nodes, "repair_upx_elf", lambda s, d: [])
 
-        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe")) == {}
+        assert _node(nodes.unpack_native_node)(self._state(tmp_path / "a.exe")) == {}
         assert len(calls) == 1
 
     def test_repaired_unpack_failure_returns_empty_dict(self, tmp_path, monkeypatch) -> None:
@@ -385,7 +394,7 @@ class TestUnpackNativeNodeRepair:
         monkeypatch.setattr(nodes, "_run_upx_unpack", fake_unpack)
         monkeypatch.setattr(nodes, "repair_upx_elf", lambda s, d: ["removed 10 trailing bytes"])
 
-        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe")) == {}
+        assert _node(nodes.unpack_native_node)(self._state(tmp_path / "a.exe")) == {}
 
     def test_repair_raising_is_swallowed(self, tmp_path, monkeypatch) -> None:
         def repair_boom(s, d):
@@ -394,4 +403,4 @@ class TestUnpackNativeNodeRepair:
         monkeypatch.setattr(nodes, "_run_upx_unpack", lambda s, d: False)
         monkeypatch.setattr(nodes, "repair_upx_elf", repair_boom)
 
-        assert nodes.unpack_native_node(self._state(tmp_path / "a.exe")) == {}
+        assert _node(nodes.unpack_native_node)(self._state(tmp_path / "a.exe")) == {}

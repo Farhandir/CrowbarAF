@@ -15,6 +15,15 @@ import nodes
 from state import AgentState, DecompiledFunction, Finding
 
 
+def _node(fn):
+    """Calls a node and drops its tool_metrics (measurement only, checked in test_tool_metrics)."""
+    def call(state):
+        out = fn(state)
+        out.pop("tool_metrics", None)
+        return out
+    return call
+
+
 def _ins(mnemonic, regs=(), scalars=(), is_call=False):
     """Instruction dict in the format expected by ``classify_syscall_stub``."""
     return {
@@ -627,7 +636,7 @@ class TestDeepInspectionSyscalls:
         monkeypatch.setattr(nodes, "run_ghidra", lambda *a, **k: result)
         state = AgentState(file_path="x", route_flag="native")
 
-        out = nodes.deep_inspection_node(state)
+        out = _node(nodes.deep_inspection_node)(state)
 
         assert out["source_code"] == result
         findings = out["findings"]
@@ -650,7 +659,7 @@ class TestDeepInspectionSyscalls:
                            value="Linux Process Injection")
         state = AgentState(file_path="x", route_flag="native", findings=[existing])
 
-        out = nodes.deep_inspection_node(state)
+        out = _node(nodes.deep_inspection_node)(state)
 
         assert out["findings"].count(existing) == 1
         assert len([f for f in out["findings"] if f.value == "Linux Process Injection"]) == 1
@@ -659,7 +668,7 @@ class TestDeepInspectionSyscalls:
         result = [DecompiledFunction(offset="0x1", c_code="x")]
         monkeypatch.setattr(nodes, "run_ghidra", lambda *a, **k: result)
         state = AgentState(file_path="x", route_flag="native")
-        assert nodes.deep_inspection_node(state) == {"source_code": result}
+        assert _node(nodes.deep_inspection_node)(state) == {"source_code": result}
 
     def test_dotnet_fallback_keeps_route_flag(self, monkeypatch) -> None:
         result = [DecompiledFunction(offset="0x1", syscall="connect")]
@@ -668,7 +677,7 @@ class TestDeepInspectionSyscalls:
         monkeypatch.setattr(nodes, "_extract_dotnet_source", lambda *a, **k: "")
         state = AgentState(file_path="x", route_flag="dotnet")
 
-        out = nodes.deep_inspection_node(state)
+        out = _node(nodes.deep_inspection_node)(state)
 
         assert out["source_code"] == result
         assert out["route_flag"] == "native"

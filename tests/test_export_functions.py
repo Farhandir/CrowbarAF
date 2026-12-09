@@ -14,6 +14,15 @@ import nodes
 from import_combos import combo_api_map
 from state import AgentState, DecompiledFunction, Finding
 
+
+def _node(fn):
+    """Calls a node and drops its tool_metrics (measurement only, checked in test_tool_metrics)."""
+    def call(state):
+        out = fn(state)
+        out.pop("tool_metrics", None)
+        return out
+    return call
+
 COMBO = {"virtualalloc", "virtualallocex", "writeprocessmemory", "createremotethread", "createremotethreadex"}
 
 
@@ -444,7 +453,7 @@ class TestDeepInspectionNode:
             file_path="a.exe", route_flag="native", ghidra_hints=[{"offset": "0x1", "rule": "r"}], findings=[finding]
         )
 
-        out = nodes.deep_inspection_node(state)
+        out = _node(nodes.deep_inspection_node)(state)
 
         assert captured == {"path": "a.exe", "hints": state.ghidra_hints,
                             "findings": [finding], "decoded_hints": []}
@@ -452,7 +461,7 @@ class TestDeepInspectionNode:
 
     def test_empty_result_is_passed_through(self, monkeypatch) -> None:
         monkeypatch.setattr(nodes, "run_ghidra", lambda *a, **k: [])
-        assert nodes.deep_inspection_node(AgentState(file_path="x", route_flag="native")) == {"source_code": []}
+        assert _node(nodes.deep_inspection_node)(AgentState(file_path="x", route_flag="native")) == {"source_code": []}
 
     def test_returns_program_functions_only_when_positive(self, monkeypatch) -> None:
         def fake_run_ghidra(path, hints, findings=None, decoded_hints=None, errors=None, stats=None):
@@ -460,7 +469,7 @@ class TestDeepInspectionNode:
             return []
 
         monkeypatch.setattr(nodes, "run_ghidra", fake_run_ghidra)
-        out = nodes.deep_inspection_node(AgentState(file_path="x", route_flag="native"))
+        out = _node(nodes.deep_inspection_node)(AgentState(file_path="x", route_flag="native"))
         assert out == {"source_code": [], "program_functions": 37}
 
 
@@ -482,13 +491,13 @@ class TestDeepInspectionGuard:
         state = AgentState(
             file_path="x", route_flag="native", source_code=[DecompiledFunction(offset="", c_code="print(1)")]
         )
-        assert nodes.deep_inspection_node(state) == {}
+        assert _node(nodes.deep_inspection_node)(state) == {}
 
     # dotnet has its own branch (TestDeepInspectionDotnet in test_unpack_nodes.py)
     @pytest.mark.parametrize("route", ["python", "fast_track", None])
     def test_skips_when_route_not_native(self, monkeypatch, route) -> None:
         self._boom(monkeypatch)
-        assert nodes.deep_inspection_node(AgentState(file_path="x", route_flag=route)) == {}
+        assert _node(nodes.deep_inspection_node)(AgentState(file_path="x", route_flag=route)) == {}
 
 
 def test_linux_dangerous_apis_raise_priority():
