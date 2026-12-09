@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 import types
 
+import pytest
+
 import ghidra_runner
 import nodes
 import report
@@ -279,3 +281,54 @@ def test_capa_unsupported_architecture_has_a_short_message(monkeypatch):
     out, hints = capa_floss.run_capa("x")
     assert hints == []
     assert out["error"] == "capa does not support this architecture (x86/x86-64 only)"
+
+
+def test_capa_runs_with_the_memory_limit(monkeypatch):
+    import subprocess
+
+    from analyzers import capa_floss
+
+    seen: dict = {}
+
+    def fake(cmd, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    monkeypatch.setattr(capa_floss, "CAPA_MAX_MEMORY_MB", 8192)
+    monkeypatch.setattr(capa_floss, "run_process_group", fake)
+    capa_floss.run_capa("x")
+    assert seen["max_memory_mb"] == 8192
+
+    monkeypatch.setattr(capa_floss, "CAPA_MAX_MEMORY_MB", 0)
+    capa_floss.run_capa("x")
+    assert seen["max_memory_mb"] is None
+
+
+@pytest.mark.parametrize("rc, stderr", [
+    (1, "Traceback (most recent call last): ... MemoryError"),
+    (-9, ""),
+])
+def test_capa_memory_failure_names_the_limit(monkeypatch, rc, stderr):
+    import subprocess
+
+    from analyzers import capa_floss
+
+    monkeypatch.setattr(capa_floss, "CAPA_MAX_MEMORY_MB", 8192)
+    monkeypatch.setattr(capa_floss, "run_process_group",
+                        lambda *a, **k: subprocess.CompletedProcess(a, rc, "", stderr))
+    out, hints = capa_floss.run_capa("x")
+    assert hints == []
+    assert "memory limit (8192 MB, CROWBAR_CAPA_MAX_MEMORY_MB)" in out["error"]
+    assert f"exit code {rc}" in out["error"]
+
+
+def test_capa_other_failure_keeps_the_generic_message(monkeypatch):
+    import subprocess
+
+    from analyzers import capa_floss
+
+    monkeypatch.setattr(capa_floss, "CAPA_MAX_MEMORY_MB", 8192)
+    monkeypatch.setattr(capa_floss, "run_process_group",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "bad rules"))
+    out, _ = capa_floss.run_capa("x")
+    assert out["error"] == "capa exited with code 1: bad rules"

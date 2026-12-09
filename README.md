@@ -383,6 +383,7 @@ export CROWBAR_TWO_SIGNAL_MALICIOUS=1      # 0 restores strict single-signal pol
 export CROWBAR_GHIDRA_TIMEOUT=1200        # seconds
 export CROWBAR_GHIDRA_MAXMEM=5g           # Ghidra JVM heap (-Xmx); empty = JVM default
 export CROWBAR_CAPA_TIMEOUT=3600
+export CROWBAR_CAPA_MAX_MEMORY_MB=8192  # capa address-space cap; 0 = no limit (over it: tool failure)
 export CROWBAR_FLOSS_TIMEOUT=600
 export CROWBAR_READELF_TIMEOUT=60
 export CROWBAR_SCRIPT_DEOBF=1           # static script deobfuscation (0 = off; nothing is executed)

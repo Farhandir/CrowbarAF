@@ -15,6 +15,9 @@ logger = logging.getLogger(__name__)
 
 CAPA_TIMEOUT_SECONDS = int(os.environ.get("CROWBAR_CAPA_TIMEOUT", "3600"))
 FLOSS_TIMEOUT_SECONDS = int(os.environ.get("CROWBAR_FLOSS_TIMEOUT", "300"))
+# Address-space cap for capa (MB); 0 disables. One small ELF drove capa's vivisect stage to
+# 15.5 GB and the kernel OOM killer; with a cap capa fails alone and is reported as a tool failure.
+CAPA_MAX_MEMORY_MB = int(os.environ.get("CROWBAR_CAPA_MAX_MEMORY_MB", "8192"))
 CAPA_RULES_ENV = "CAPA_RULES"  # rule directory for capa -r; if empty, capa's built-in rules are tried
 
 
@@ -425,9 +428,17 @@ def run_capa(file_path: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
         if rules:
             cmd += ["-r", rules]
         cmd.append(file_path)
-        proc = run_process_group(cmd, timeout=CAPA_TIMEOUT_SECONDS)
+        proc = run_process_group(
+            cmd, timeout=CAPA_TIMEOUT_SECONDS, max_memory_mb=CAPA_MAX_MEMORY_MB or None
+        )
         if proc.returncode != 0:
             stderr = " ".join(proc.stderr.split()) or "stderr empty"
+            if CAPA_MAX_MEMORY_MB > 0 and (
+                proc.returncode == -9 or "MemoryError" in stderr or "Cannot allocate memory" in stderr
+            ):
+                return {"error": f"capa exceeded the memory limit ({CAPA_MAX_MEMORY_MB} MB, "
+                                 f"CROWBAR_CAPA_MAX_MEMORY_MB) or was killed: exit code "
+                                 f"{proc.returncode}: {stderr[-300:]}"}, []
             if re.search(r"target a supported\b.{0,40}\barchitecture", stderr):
                 return {"error": "capa does not support this architecture (x86/x86-64 only)"}, []
             return {"error": f"capa exited with code {proc.returncode}: {stderr}"}, []

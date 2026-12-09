@@ -80,3 +80,38 @@ def test_real_grandchild_is_killed_on_timeout(tmp_path) -> None:
     while _alive(worker) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _alive(worker)
+
+
+def test_no_memory_limit_by_default(monkeypatch) -> None:
+    seen: dict = {}
+
+    class P(FakePopen):
+        def __init__(self, cmd, **kwargs):
+            seen.update(kwargs)
+            super().__init__(cmd, **kwargs)
+
+    monkeypatch.setattr(common.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(common.subprocess, "Popen", P)
+    common.run_process_group(["tool"], timeout=1)
+    common.run_process_group(["tool"], timeout=1, max_memory_mb=0)
+    assert "preexec_fn" not in seen
+
+
+_ALLOC = "import sys; b = bytearray(int(sys.argv[1]) * 1024 * 1024); print(len(b))"
+
+
+def test_memory_limit_makes_a_runaway_child_fail() -> None:
+    # 512 MB address space is far too small for a 1 GB allocation: the child fails alone.
+    res = common.run_process_group(
+        [sys.executable, "-c", _ALLOC, "1024"], timeout=30, max_memory_mb=512
+    )
+    assert res.returncode != 0
+    assert "MemoryError" in res.stderr
+
+
+def test_memory_limit_lets_a_normal_child_finish() -> None:
+    res = common.run_process_group(
+        [sys.executable, "-c", _ALLOC, "16"], timeout=30, max_memory_mb=2048
+    )
+    assert res.returncode == 0
+    assert res.stdout.strip() == str(16 * 1024 * 1024)
