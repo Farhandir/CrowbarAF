@@ -955,8 +955,9 @@ def test_fail_closed_empty_address_critical():
     assert out.fail_closed is True
 
 
-def test_llm_high_confidence_promotes_multiple_behavior_functions():
-    # Policy C v2: >= LLM_MIN_ANALYZED analyzed functions and >= 3 canonical classes.
+def test_llm_high_confidence_alone_is_needs_review_with_reason():
+    # >= LLM_MIN_ANALYZED analyzed functions and >= 3 canonical classes: the LLM is still one
+    # source, so without a deterministic tool it explains a review verdict, never malicious.
     fns = [_fn(f"0x{i}", "code") for i in range(1, 26)]
     summaries = {
         f"0x{i}": FunctionSummary(offset=f"0x{i}", summary="persistence, network and file deletion",
@@ -965,8 +966,9 @@ def test_llm_high_confidence_promotes_multiple_behavior_functions():
     }
     summaries.update({f"0x{i}": _summary(f"0x{i}", False) for i in range(4, 26)})
     v = compute_verdict(fns, [], summaries)
-    assert v["verdict"] == "malicious"
+    assert v["verdict"] == "needs_review"
     assert v["counts"]["llm_high_confidence"] is True
+    assert any("not corroborated by a deterministic tool" in r for r in v["reasons"])
     assert v["counts"]["behavior_classes"] >= 3
 
 

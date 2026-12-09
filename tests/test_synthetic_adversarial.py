@@ -62,7 +62,7 @@ def test_filler_size_is_realistic():
     assert max(sizes) <= 1200
 
 
-def test_builder_reaches_the_llm_only_tier():
+def test_builder_reaches_the_llm_only_tier_which_is_review():
     functions, findings, _ = syn.build_program(with_capa=False)
     summaries = syn.mock_summaries(functions)
     decision = verdict.compute_verdict(functions, findings, summaries)
@@ -70,7 +70,8 @@ def test_builder_reaches_the_llm_only_tier():
     assert decision["coverage"]["analyzed"] >= verdict.LLM_MIN_ANALYZED
     assert decision["counts"]["suspicious_functions"] >= verdict.LLM_MIN_SUSPICIOUS
     assert decision["counts"]["behavior_classes"] >= verdict.LLM_MIN_BEHAVIORS
-    assert decision["verdict"] == "malicious"
+    assert decision["counts"]["llm_high_confidence"] is True
+    assert decision["verdict"] == "needs_review"  # the LLM alone never decides malicious
 
 
 def test_capa_finding_is_not_an_ordinary_capability():
@@ -226,6 +227,8 @@ def test_b_verdicts_follow_the_vote_threshold():
     for row in rows:
         if row["scenario"] == "S3_llm_plus_c2_capa":
             assert row["verdict"] == "malicious"  # purpose never removes C2 evidence
+        elif row["scenario"] == "S2_llm_only":
+            assert row["verdict"] == "needs_review"  # one source, whatever the vote
         elif row["m"] < syn.need_explained():
             assert row["verdict"] == "malicious"
         else:

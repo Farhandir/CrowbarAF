@@ -136,9 +136,10 @@ flowchart TD
 - **Decision recall first:** critical findings (YARA, high-confidence
   capa/IoC, C2-like URLs) are **must-include** — they bypass priority and the
   budget. A priority-0 payload is still caught when the evidence points at it.
-- **Policy C v2:** `malicious` needs two independent signals, or a high-confidence
-  LLM-only path: at least 3 suspicious functions, at least 2 distinct behavior
-  classes, and at least 60% coverage. Single weak signals remain `needs_review`.
+- **Policy C v2:** `malicious` needs two independent signals; the LLM counts as
+  one of them at most, so a deterministic tool must always corroborate it. An
+  LLM-only result stays `needs_review`, with a high-confidence note when it has at
+  least 3 suspicious functions, 3 behavior classes and 60% coverage.
 - **Evidence as data:** findings are rendered as `DATA: {...}` JSON. Instruction-
   like strings are quarantined; the original stays in the trace.
 - **Claims are graded:** every AI claim is `verified_claim`,
@@ -373,9 +374,9 @@ export CROWBAR_LLM_TIMEOUT=300             # per-request socket timeout (s); hun
 export CROWBAR_LLM_BATCH_SIZE=10
 export CROWBAR_LLM_SINGLE_PASS=1           # one prompt when it fits
 export CROWBAR_LLM_SINGLE_PASS_MAX=40      # only for small samples
-export CROWBAR_LLM_MIN_SUSPICIOUS=3        # Policy C v2 LLM-only threshold
+export CROWBAR_LLM_MIN_SUSPICIOUS=3        # LLM high-confidence note (never malicious alone)
 export CROWBAR_LLM_MIN_BEHAVIORS=3        # canonical behavior classes
-export CROWBAR_LLM_MIN_ANALYZED=20        # LLM-only malicious needs this many analyzed functions
+export CROWBAR_LLM_MIN_ANALYZED=20        # high-confidence note needs this many analyzed functions
 export CROWBAR_LLM_C2_TRIAGE=0            # advisory C2 candidate triage, off by default; 1 = one LLM call, never changes the verdict
 export CROWBAR_LLM_MIN_COVERAGE=0.6
 export CROWBAR_TWO_SIGNAL_MALICIOUS=1      # 0 restores strict single-signal policy

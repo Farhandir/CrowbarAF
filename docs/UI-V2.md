@@ -50,9 +50,9 @@ Gereksinimler:
 - **LLM ile işle** → state doğrulanır, LLM + policy C çalışır, verdict/rapor/DB
   üretilir.
 - API key yalnızca host ortamında (`CROWBAR_LLM_API_KEY`); UI'den istenmez.
-- Policy C v2: LLM-only durumda en az 3 şüpheli fonksiyon, en az 2 farklı
-  davranış sınıfı ve %60 coverage varsa `malicious`; aksi halde
-  `needs_review`. Deterministic sinyaller varsa mevcut iki-sinyal kuralı geçerli.
+- Policy C v2: `malicious` için iki bağımsız sinyal gerekir; LLM en fazla biridir.
+  Yalnız LLM sinyali her zaman `needs_review` kalır; en az 3 şüpheli fonksiyon,
+  3 davranış sınıfı ve %60 coverage varsa gerekçeye "yüksek güvenli LLM" notu düşer.
 - Gerçek malware için lokal model kullanın.
 
 ### 3. History / Compare

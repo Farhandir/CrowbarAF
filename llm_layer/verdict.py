@@ -11,9 +11,10 @@ C2-like detection is token based: a finding is only critical when it contains a
 URL/IP that is not a known schema/signature host or a version-like dotted number.
 In the file verdict, an IP (raw or URL host) is the strong "c2" signal; a finding whose
 only tokens are domain-name URLs is the medium "url" signal (still critical/fail-closed).
-The LLM-only high-confidence tier (Policy C v2) additionally requires a large
-enough analyzed surface, several suspicious functions, and at least three
-canonical behavior classes. Free-text behavior strings do not count as classes.
+The LLM is one source and never makes a sample malicious on its own. Its
+high-confidence tier (a large enough analyzed surface, several suspicious functions,
+at least three canonical behavior classes; free-text behavior strings do not count)
+only adds an explanation to a needs_review verdict.
 
 Integrity: a critical finding with ``verified=False`` (a statically extracted text IoC
 that is not present in the file bytes) is never evidence for "malicious"; it only
@@ -95,7 +96,7 @@ CONFIDENCE_FLOOR = 0.7
 LLM_MIN_SUSPICIOUS = int(os.getenv("CROWBAR_LLM_MIN_SUSPICIOUS", "3"))
 LLM_MIN_BEHAVIORS = int(os.getenv("CROWBAR_LLM_MIN_BEHAVIORS", "3"))
 LLM_MIN_COVERAGE = float(os.getenv("CROWBAR_LLM_MIN_COVERAGE", "0.6"))
-# A handful of functions is too small a surface for an LLM-only malicious call.
+# A handful of functions is too small a surface for the LLM high-confidence tier.
 LLM_MIN_ANALYZED = int(os.getenv("CROWBAR_LLM_MIN_ANALYZED", "20"))
 
 # LLM summaries are one signal; multiple distinct behavior classes are required
@@ -526,10 +527,11 @@ def compute_verdict(
     if script_only:
         two_signal = False
 
-    # LLM-only high-confidence tier (Policy C v2): several suspicious functions,
-    # at least three canonical behavior classes, enough coverage and a large
-    # enough analyzed surface. Free-text behavior strings are not classes.
-    # This is still one source; it is deliberately gated, not a replacement for C.
+    # LLM high-confidence tier: several suspicious functions, at least three canonical
+    # behavior classes, enough coverage and a large enough analyzed surface. Free-text
+    # behavior strings are not classes. It is still one source: it never makes a sample
+    # malicious on its own (a deterministic tool must corroborate), it only explains
+    # a needs_review verdict.
     behavior_classes: set[str] = set()
     for fn in susp:
         summary = summaries[fn.offset]
@@ -562,13 +564,9 @@ def compute_verdict(
     unknown_reasons: list[str] = []
     next_actions: list[str] = []
 
-    if require_two_signals and (two_signal or llm_high):
+    if require_two_signals and two_signal:
         verdict = MALICIOUS
-        if two_signal:
-            reasons.append("corroborated signals: " + ", ".join(sorted(signals)))
-        else:
-            reasons.append(f"LLM high-confidence: {len(susp)} suspicious function(s), "
-                           f"{len(behavior_classes)} behavior class(es)")
+        reasons.append("corroborated signals: " + ", ".join(sorted(signals)))
     elif require_two_signals and strong:
         verdict = NEEDS_REVIEW
         if script_only:
@@ -576,6 +574,12 @@ def compute_verdict(
                            "an independent source is required for malicious")
         reasons.append("single strong signal (" + ", ".join(sorted(strong))
                        + "); corroboration required")
+        if llm_high:
+            reasons.append(
+                f"LLM high-confidence: {len(susp)} suspicious function(s), "
+                f"{len(behavior_classes)} behavior class(es); not corroborated by a "
+                "deterministic tool, so it cannot make the sample malicious"
+            )
         if llm_small_surface:
             reasons.append(
                 f"LLM-only signal on small surface ({len(analyzed)} analyzed function(s) "
