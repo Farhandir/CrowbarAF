@@ -60,7 +60,12 @@ not legal or professional security advice.
 ```mermaid
 flowchart LR
     S["Sample"] --> T["DIE + YARA triage"]
-    T --> U{"Packed?"}
+    T -->|"JS / VBS / PS1 / HTA / BAT / LNK"| SC["Script route<br/>static deobfuscation + LNK parsing"]
+    SC --> L
+    T --> C{"Container?"}
+    C -->|"NSIS / Inno / 7z / zip / rar / cab"| M["Members<br/>extracted, never executed"]
+    M --> U
+    C -->|"no"| U{"Packed?"}
     U -->|"UPX / PyInstaller / .NET"| V["Unpacked sample"]
     U -->|"native"| V
     V --> F1["capa"]
@@ -81,28 +86,34 @@ flowchart LR
 
 | Stage | What happens |
 |---|---|
-| **Triage** | DIE identifies type/packer/arch; YARA matches rules. |
-| **Unpack** | UPX, PyInstaller and .NET are handled before static analysis. |
-| **Static features** | capa capabilities, FLOSS strings/IoCs, imports/imphash, section entropy, PE metadata. |
-| **Ghidra** | Functions are scored and decompiled; string xrefs map IoCs to functions. Auto decompile: all functions up to 300, otherwise top 300 (configurable). |
-| **LLM layer** | Per-function summaries under a token budget, with verified claims. |
-| **Verdict** | Four deterministic states: `malicious`, `needs_review`, `unknown`, `no_evidence` — never `clean`. |
-| **Output** | Markdown/HTML/JSON report downloads, SQLite, and the `/v2` FastAPI UI. |
+| **Triage** | DIE identifies type/packer/arch (architecture is read from the PE/ELF header); YARA matches rules. |
+| **Script route** | JS/VBS/PS1/HTA/WSF/BAT and Windows shortcuts (LNK) skip Ghidra: static deobfuscation (base64, gzip/deflate, single-byte XOR, string concatenation) and MS-SHLLINK parsing, including the target path from the LinkTargetIDList. Nothing is executed. |
+| **Containers** | Installers and archives (NSIS, Inno, 7z, zip, rar, cab) are listed and extracted with 7-Zip; YARA runs on every member, the most relevant PE/ELF members get FLOSS/capa/Ghidra. |
+| **Unpack** | UPX (including tampered UPX ELF headers, repaired on a copy), PyInstaller and .NET (ILSpy, per-member C# source) before static analysis. |
+| **Static features** | capa capabilities, FLOSS strings/IoCs (built-in static strings if FLOSS fails), imports/imphash, section entropy, PE metadata, appended data. |
+| **Ghidra** | Functions are scored and decompiled; string xrefs map IoCs to functions; Linux syscall stubs are detected and renamed. Auto decompile: all functions up to 300, otherwise top 300 (configurable). |
+| **LLM layer** | Per-function summaries under a token budget, then a whole-program purpose vote. Author-chosen names are hidden from the model. |
+| **Verdict** | Four deterministic states: `malicious`, `needs_review`, `unknown`, `no_evidence` — never `clean`. Tool failures and timeouts are reported, not hidden. |
+| **Output** | Markdown/HTML/JSON report downloads, SQLite, and the `/v2` FastAPI UI. Every state also records per-tool time and memory. |
 
 
 ### What happens to a sample
 
-1. **Triage** — DIE identifies the format/packer; YARA checks known rules.
+1. **Triage** — DIE identifies the format/packer; YARA checks known rules. Scripts
+   and LNK files take the script route; installers/archives are extracted and their
+   members analyzed.
 2. **Unpack** — UPX, PyInstaller and .NET are unpacked before analysis.
 3. **Collect evidence** — capa, FLOSS, imports/imphash, entropy, PE metadata.
 4. **Decompile + map** — Ghidra inventories all functions first, then auto-decompiles
    all up to 300 (or top 300 above that), and links string IoCs to functions by xref.
 5. **Analyze under budget** — the LLM gets local findings plus a global digest;
-   critical findings are always included.
-6. **Verify** — claims are checked against code/findings; instruction-like tool
-   text is quarantined.
+   critical findings are always included; author-chosen names are replaced with
+   neutral ones.
+6. **Assess purpose** — when functions look suspicious, the LLM is asked up to 9
+   times whether the whole program's purpose explains them (at least 3 of 9 answers
+   must agree). Instruction-like tool text is quarantined throughout.
 7. **Decide** — fail-closed verdict (`malicious` / `needs_review` / `unknown` /
-   `no_evidence`).
+   `no_evidence`); a deterministic tool must corroborate every `malicious`.
 8. **Persist** — trace, SQLite, Markdown/HTML/JSON and the FastAPI UI.
 
 ---
@@ -119,14 +130,14 @@ flowchart TD
     D --> F
     E --> F
     F --> G["LLM summary<br/>strict JSON"]
-    G --> H["Claim verifier<br/>verified / file-level / unverified"]
-    H --> I{"Fail-closed"}
-    I -->|"benign + critical finding"| J["unknown"]
+    G --> I{"Fail-closed"}
+    I -->|"benign + critical finding"| J["unknown function"]
     I -->|"benign, no critical"| K["benign function"]
-    I -->|"suspicious"| L["malicious"]
-    J --> V["File verdict"]
+    I -->|"suspicious"| L["suspicious function"]
+    J --> V["File verdict<br/>deterministic signals + LLM signal"]
     K --> V
-    L --> V
+    L --> P["Purpose vote<br/>up to 9 answers"]
+    P --> V
     V --> O["malicious / needs_review / unknown / no_evidence"]
 ```
 
@@ -140,10 +151,23 @@ flowchart TD
   one of them at most, so a deterministic tool must always corroborate it. An
   LLM-only result stays `needs_review`, with a high-confidence note when it has at
   least 3 suspicious functions, 3 behavior classes and 60% coverage.
+- **Purpose vote:** functions are judged one by one, so legitimate tools look
+  suspicious. A whole-program assessment is asked up to 9 times (stops early once
+  the outcome is fixed); when at least a quarter of the answers say the purpose
+  explains every suspicious behavior, the LLM signal drops from strong to medium.
+  It never removes YARA/C2 evidence, and a failed answer counts as "not explained".
+- **Names hidden:** author-chosen function, global and local names are replaced
+  by addresses before the prompt, so `backup_files` cannot vouch for destructive
+  code; imported API, libc and syscall names stay because they are behavior
+  (`CROWBAR_LLM_ANONYMIZE=0` disables it; .NET and Go/C++ qualified names are not
+  covered).
 - **Evidence as data:** findings are rendered as `DATA: {...}` JSON. Instruction-
   like strings are quarantined; the original stays in the trace.
-- **Claims are graded:** every AI claim is `verified_claim`,
-  `verified_observation`, `file_level` or `unverified`.
+- **Claims are graded, not trusted:** every AI claim is labeled `verified_claim`,
+  `verified_observation`, `file_level` or `unverified` in the report. The grades
+  help the analyst; they are not a verdict signal.
+- **C2 triage is opt-in:** `CROWBAR_LLM_C2_TRIAGE=1` adds one advisory call that
+  labels the deterministic C2 candidates; it never changes the verdict.
 - **Fail-closed:** a benign LLM verdict cannot override a critical finding; the
   function becomes `unknown`, not `clean`.
 
@@ -155,9 +179,9 @@ Deep dive: [`docs/EVIDENCE-CHANNEL.md`](docs/EVIDENCE-CHANNEL.md).
 
 | Verdict | Meaning |
 |---|---|
-| `malicious` | Corroborated signals (YARA/IP C2/LLM plus a second class) or high-confidence multi-function LLM evidence. Domain-name URLs count as medium evidence (`url`), not as strong C2. |
-| `needs_review` | Medium-authority evidence (capa/import/IoC/domain URL), a single strong signal, a C2-like string, or a conflict. The reasons say when the verdict is URL-dependent. |
-| `unknown` | Coverage too low, packed sample, all functions unknown, tool/analysis failure. |
+| `malicious` | Two independent signal classes, at least one strong (YARA, IP/C2 string, or an LLM signal the purpose vote did not explain). The LLM is one class at most, so a deterministic tool always corroborates. Domain-name URLs count as medium evidence (`url`), not as strong C2; a script's combo and its URLs come from one analyzer and count once. |
+| `needs_review` | Medium-authority evidence (capa/import/IoC/domain URL), a single strong signal, an LLM-only result (even a high-confidence one), a C2-like string, or a conflict. The reasons say when the verdict is URL-dependent or when the purpose vote explained the behavior. |
+| `unknown` | Coverage too low, packed sample, all functions unknown, tool/analysis failure. Undecodable encrypted payloads (script or container) are named in the reasons. |
 | `no_evidence` | Fully covered surface analyzed; no malicious evidence found. |
 
 **There is no `clean`.** Absence of evidence is reported as a scoped
@@ -385,6 +409,9 @@ export CROWBAR_LLM_MIN_SUSPICIOUS=3        # LLM high-confidence note (never mal
 export CROWBAR_LLM_MIN_BEHAVIORS=3        # canonical behavior classes
 export CROWBAR_LLM_MIN_ANALYZED=20        # high-confidence note needs this many analyzed functions
 export CROWBAR_LLM_C2_TRIAGE=0            # advisory C2 candidate triage, off by default; 1 = one LLM call, never changes the verdict
+export CROWBAR_LLM_PURPOSE=1              # whole-program purpose vote (0 = off)
+export CROWBAR_LLM_PURPOSE_VOTES=9        # at most this many answers; a quarter must explain the behavior
+export CROWBAR_LLM_ANONYMIZE=1            # hide author-chosen names from the LLM (0 = off)
 export CROWBAR_LLM_MIN_COVERAGE=0.6
 export CROWBAR_TWO_SIGNAL_MALICIOUS=1      # 0 restores strict single-signal policy
 export CROWBAR_GHIDRA_TIMEOUT=1200        # seconds
@@ -424,13 +451,15 @@ CrowbarAF/
 ├── vm_transport.py                  # VBoxManage guestcontrol transport
 ├── host_analyze.py                  # host-side LLM stage (split mode)
 ├── sandbox/                         # offline VM scripts + threat model
-├── scripts/                         # setup + environment checks
+├── scripts/                         # setup, environment checks, run manifest
+├── experiments/                     # cost/fidelity/adversarial harnesses (synthetic)
 ├── llm_layer/                       # context, prompts, verifier, verdict
 ├── export_functions.py              # Ghidra: priority + IoC xref
 ├── db.py / report.py                # SQLite + MD/HTML/JSON reports
 ├── docs/                            # Turkish internal/paper docs
-├── tests/                           # pipeline + LLM-layer tests (738)
-├── results/archive/                 # comparable experiment records
+├── tests/                           # pipeline + LLM-layer tests (1,600+, no real samples)
+├── results/archive/                 # comparable experiment records (synthetic)
+├── results/real-malware-study.md    # real-sample study log (aggregates only)
 └── docs/assets/                     # logo
 ```
 
@@ -454,19 +483,31 @@ CrowbarAF/
 - [`docs/TOOL-ADDITIONS.md`](docs/TOOL-ADDITIONS.md) — how to add analysis tools
 - [`results/archive/README.md`](results/archive/README.md) — experiment setup,
   records, metrics and pitfalls
+- [`results/real-malware-study.md`](results/real-malware-study.md) — real-sample
+  study log (Turkish): problems, root causes, fixes and evasion techniques
 
 ---
 
 ## Status and limits
 
-- End-to-end verified on harmless ELF/PE samples and a known Mirai ELF smoke
-  test: triage → unpack → static features → Ghidra → LLM → SQLite/UI/report.
+- **Code freeze:** the evaluation runs use tag `freeze-2026-12-09`. Later
+  changes are documented, not mixed into those runs.
+- Development set (real PE/ELF/script samples in an offline VM, verdicts
+  recomputed on the final policy from the saved LLM outputs): 36/36 benign samples
+  `needs_review` (no false `malicious`), 19/25 malicious samples `malicious`;
+  a separate control set of 43 benign samples gave 2 false `malicious`. Per-run
+  notes, problems and fixes (sample numbers and aggregate metrics only):
+  [`results/real-malware-study.md`](results/real-malware-study.md).
+- Known misses stay `needs_review` and are reported as limits: payloads that are
+  encrypted inside the file or fetched at run time (side-loading with an encrypted
+  blob, GuLoader-style NSIS) cannot be recovered statically.
 - MIPS is a known coverage boundary: capa supports x86 only; Ghidra still
-  decompiles MIPS, but deterministic capability evidence can be absent. Policy
-  C v2 can promote strong multi-function LLM evidence, otherwise the result is
-  `needs_review`.
-- Local 9B precision is limited; the LLM is an assistant, not an unconditional
-  verdict authority. Frontier comparison is ongoing.
+  decompiles MIPS, but deterministic capability evidence can be absent; without YARA or
+  C2 evidence the result is `needs_review` at most.
+- LLM answers vary between runs on the same code. The LLM is never the only
+  signal for `malicious`, but when one deterministic signal is present a
+  borderline sample can still move between `needs_review` and `malicious` from
+  run to run.
 - Real malware in production has thousands of functions and stronger
   packers/obfuscation; auto-decompile is capped at 300.
 - Unknown is not clean: every negative is scoped by coverage and reasons.
