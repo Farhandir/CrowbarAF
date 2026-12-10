@@ -19,9 +19,9 @@
 | Commit e-postaları | ✅ GitHub noreply adreslerine çevrildi (history rewrite) |
 | Secret taraması | ✅ gitleaks 0 (imphash allowlist), trufflehog 0 |
 | LICENSE / SECURITY / CITATION | ✅ Apache-2.0 + NOTICE + SECURITY.md + CITATION.cff |
-| `.github` CI / CODEOWNERS | ❌ yok |
+| `.github` CI / CODEOWNERS | ✅ CI (`ci.yml`); CODEOWNERS yok |
 | Repo boyutu | ~9 MiB; büyük binary yok |
-| Branch | `master`; arkadaş doğrudan push etmiş, PR/branch protection yok |
+| Branch | `master` korumalı; değişiklikler dal → PR ile gelir |
 
 ## 2. Public olunca ne olur?
 
@@ -86,7 +86,7 @@ Lisans **kopyalamayı teknik olarak engellemez**; sadece hukuki kullanım şart�
 ## 5. Public yapma kararı
 
 **Öneri:** Gerçek malware çalışması ve yayın olgunlaşana kadar **private**
-tut; arkadaşı collaborator olarak ekle. Public’e geçilecekse yukarıdaki checklist
+tut; ekip üyelerini collaborator olarak ekle. Public’e geçilecekse yukarıdaki checklist
 tamamlanmalı; aksi halde secret/kişisel veri/erken sonuç riski var.
 
 ## 6. Kurulum (public/private fark etmez)
