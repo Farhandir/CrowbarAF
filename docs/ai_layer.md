@@ -2,7 +2,7 @@
 
 > **Kapsam:** `ai_reverser_agent`, `ai_supervisor_agent` ve bunların üzerine
 > kurulacağı **bottom-up (aşağıdan yukarı) özetleme orkestrasyonu**.
-> `ioc_extractor_node` (eski adı `ai_extractor_agent`; deterministik) / IoC çıkarımı ve arayüz bu notun dışında (arkadaşın alanı).
+> `ioc_extractor_node` (eski adı `ai_extractor_agent`; deterministik) / IoC çıkarımı ve arayüz bu notun dışında.
 >
 > **Statü:** Tasarım notu. Kod değil, kararların ve sınırların kaydı.
 
@@ -212,7 +212,7 @@ Katmanlı savunma:
 
 ## 8. Diğer bileşenlerden beklenen arayüz
 
-### 8.1 `Ghidra export` şeması (arkadaşın tarafından beklenen)
+### 8.1 `Ghidra export` şeması (pipeline tarafından beklenen)
 
 Bottom-up özetleme için `DecompiledFunction` **şu alanları da** taşımalı:
 

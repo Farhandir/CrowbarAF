@@ -51,7 +51,7 @@ Activate the environment:
 Next:
   python main.py <sample> --no-llm --no-db --out state.json
   # or read the split-mode guide:
-  # docs/HANDOFF-VM-SMOKE.md
+  # sandbox/README.md
 
 API keys are never needed for the offline VM stage.
 EOF

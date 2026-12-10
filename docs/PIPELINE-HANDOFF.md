@@ -101,7 +101,7 @@ Host:        host_analyze.py --state state.json --out state_llm.json [--db [PATH
   Diğer kontroller başarısız olsa bile anahtar taraması çalışır. Testler: `tests/test_validate_state.py`.
 - Windows notu: `chmod` etkisizdir; izin kontrolü ve `0o600` testleri yalnızca POSIX'te çalışır. `sandbox/*.sh`
   bash'tir (VM/WSL).
-- Kapsam dışı: gerçek zararlı batch'i, bulut API koşuları, etik/legal onay (bkz. `docs/HANDOFF-*.md`).
+- Kapsam dışı: gerçek zararlı batch'i, bulut API koşuları, etik/legal onay.
 
 ## 2c. Otorite katmanları ve Policy C (iki sinyal) — **done**
 
@@ -285,4 +285,4 @@ Pipeline'ın ürettiği ve LLM katmanının tükettiği yapı:
 - Authenticode yalnızca **varlık** (doğrulama yok, `osslsigncode` yok); Ghidra FID/BSim yok; TLSH benzerlik karşılaştırması yok.
 - Araç başına "unique contribution" ölçümü ve benign baseline yok.
 - `verified` yalnızca FLOSS statik IoC'leri için; capa/YARA için araç-çıktısı hash'i ve tool-version kaydı yok (bkz. `EVIDENCE-CHANNEL.md` §3).
-- Gerçek zararlı batch'i, bulut API koşuları ve etik/legal onay bu belgenin kapsamı dışında (`docs/HANDOFF-FULL-STUDY.md`).
+- Gerçek zararlı batch'i, bulut API koşuları ve etik/legal onay bu belgenin kapsamı dışında.

@@ -32,7 +32,7 @@ Repo → **Settings** → **Branches** → **Add branch protection rule**:
   - Required check: **`tests`**
   - Require branches to be up to date: açık
 - ✅ **Do not allow bypassing the above settings** (enforce admins)
-- ✅ **Restrict who can push** (istersen sadece sen/arkadaş)
+- ✅ **Restrict who can push** (yalnız bakımcılar)
 - ❌ Allow force pushes
 - ❌ Allow deletions
 

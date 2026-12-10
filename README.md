@@ -472,10 +472,8 @@ CrowbarAF/
 - [`docs/EVIDENCE-CHANNEL.md`](docs/EVIDENCE-CHANNEL.md) — evidence hardening,
   fail-closed verdicts, injection/recall notes
 - [`docs/PIPELINE-HANDOFF.md`](docs/PIPELINE-HANDOFF.md) — data contract and TODOs
-- [`docs/HANDOFF-VM-SMOKE.md`](docs/HANDOFF-VM-SMOKE.md) — split-mode VM smoke
-  handoff for a teammate (benign samples, no keys)
-- [`docs/HANDOFF-FULL-STUDY.md`](docs/HANDOFF-FULL-STUDY.md) — full remaining
-  study package (items 1–5) with ownership and safety gates
+- [`sandbox/README.md`](sandbox/README.md) — split VM/host mode, threat model
+  and transfer rules
 - [`docs/PUBLISHING.md`](docs/PUBLISHING.md) — public-repo checklist, secret/
   sample/personal-data audit, licensing and branch protection
 - [`docs/CI.md`](docs/CI.md) — GitHub Actions CI and branch-protection setup
