@@ -129,6 +129,23 @@ def _as_float(value) -> float:
         return 0.0
 
 
+def _conflict_warning(v4: dict) -> str:
+    """Warn when a malicious verdict conflicts with the LLM's whole-program purpose assessment.
+
+    Display only: the verdict, its level and its signals are never changed here.
+    """
+    purpose = v4.get("purpose") or {}
+    label = {"benign_tool": "an ordinary tool", "dual_use": "a dual-use tool"}.get(
+        str(purpose.get("assessment") or ""))
+    if v4.get("verdict") != "malicious" or not purpose.get("llm") or not label:
+        return ""
+    text = defang_text(str(purpose.get("purpose") or "")).strip().rstrip(".")
+    return (f"Possible false alarm: the verdict is malicious, but the LLM describes the program as {label}"
+            + (f" ({text})" if text else "")
+            + ". This is an opinion, not evidence, and version information can be forged: "
+              "verify the signature, hash and origin of the file before acting.")
+
+
 def _analyst_summary(
     v4: dict,
     state_v: str | None,
@@ -211,7 +228,7 @@ def _analyst_summary(
                             "(cap CROWBAR_CONTAINER_MAX_ANALYZED).")
 
     return {"verdict": state_v, "signals": signals, "why": why,
-            "review_first": review_first}
+            "review_first": review_first, "warning": _conflict_warning(v4)}
 
 
 def _technique_name(entry) -> str:
@@ -577,6 +594,8 @@ def render_markdown(rep: dict) -> str:
     if rep.get("overview"):
         L += ["## Overview", "", rep["overview"], ""]
     L.append("## Analyst summary")
+    if analyst.get("warning"):
+        L += [f"> **Warning:** {analyst['warning']}", ""]
     if analyst.get("verdict") or v.get("state"):
         L.append(f"- **State:** `{analyst.get('verdict') or v['state']}`")
     L.append(f"- **Level:** `{v['level']}` — {v['note']}")
@@ -745,6 +764,8 @@ def render_html(rep: dict) -> str:
                      f'<p>{_esc(rep["overview"])}</p></section>')
     state = analyst.get("verdict") or v.get("state") or ""
     parts.append('<section class="card"><h2>Analyst summary</h2>')
+    if analyst.get("warning"):
+        parts.append(f'<p class="warn">Warning: {_esc(analyst["warning"])}</p>')
     parts.append(f'<p><span class="badge" style="background:{color}">{_esc(level)}</span> '
                  + (f'<code>{_esc(state)}</code>' if state else "") + '</p>')
     if v.get("note"):

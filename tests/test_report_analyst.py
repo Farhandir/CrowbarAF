@@ -276,3 +276,32 @@ def test_limitations_do_not_claim_unknown_when_verdict_exists():
     assert not any("verdict is unknown" in x for x in lims)
     assert any("medium-strength signals and the LLM" in x for x in lims)
     assert any("verdict is unknown" in x for x in report.build(_state())["limitations"])
+
+
+def _purpose_verdict(verdict="malicious", assessment="benign_tool", llm=True, text="Credential manager <b>tool</b>"):
+    v = _url_dependent_verdict()
+    v.update(verdict=verdict, purpose={"llm": llm, "assessment": assessment, "purpose": text})
+    return v
+
+
+def test_malicious_verdict_with_benign_purpose_shows_warning_without_changing_verdict():
+    for assessment, label in (("benign_tool", "an ordinary tool"), ("dual_use", "a dual-use tool")):
+        rep = report.build(_state(verdict=_purpose_verdict(assessment=assessment)))
+        warning = rep["analyst_summary"]["warning"]
+        assert warning.startswith("Possible false alarm") and label in warning
+        assert "opinion, not evidence" in warning
+        assert rep["analyst_summary"]["verdict"] == "malicious"
+        assert "> **Warning:** Possible false alarm" in report.render_markdown(rep)
+        html = report.render_html(rep)
+        assert 'class="warn">Warning: Possible false alarm' in html
+        assert "<b>tool</b>" not in html
+
+
+def test_no_conflict_warning_without_a_conflict():
+    cases = [_purpose_verdict(verdict="needs_review"), _purpose_verdict(assessment="malicious"),
+             _purpose_verdict(assessment="unclear"), _purpose_verdict(llm=False), _url_dependent_verdict()]
+    for verdict in cases:
+        rep = report.build(_state(verdict=verdict))
+        assert rep["analyst_summary"]["warning"] == ""
+        assert "Possible false alarm" not in report.render_markdown(rep)
+        assert "Possible false alarm" not in report.render_html(rep)
