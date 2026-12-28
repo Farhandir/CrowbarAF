@@ -5,17 +5,15 @@
 #   pip install -r requirements-tools.txt
 #
 # NOTE: pyghidra is NOT here -- it is installed from the wheel bundled with the
-# Ghidra installation (see docs/SETUP.md).
+# Ghidra installation (see docs/INSTALL.md).
 
 flare-capa>=10
 flare-floss>=3
 yara-python>=4
 pyinstxtractor-ng>=2026.7
-decompyle3>=3.9
 
-# NOTE: pyinstxtractor-ng (xdis>=6.3) and decompyle3 (xdis<6.3) may conflict.
-# pycdc is the primary .pyc decompiler, so this is not a problem in practice;
-# if needed, skip decompyle3 and use only pycdc.
+# decompyle3 is not listed: it needs xdis<6.3 and pyinstxtractor-ng needs xdis>=6.3,
+# so pip cannot install both. pycdc is the .pyc decompiler (see docs/INSTALL.md).
 
 # Optional TLSH; you can skip this line if you do not have a C compiler.
 py-tlsh>=4.7

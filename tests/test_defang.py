@@ -25,6 +25,8 @@ from utils import defang_finding, defang_ioc, defang_iocs, defang_text
     ("user@evil.example.com", "user@evil.example[.]com"),
     ("http://[::1]:8080/x", "hxxp://[::1]:8080/x"),
     ("http://localhost/x", "hxxp://localhost/x"),
+    ("http://a.example.com:8081,http://b.example.org:8081,https://c.example.net/x",
+     "hxxp://a.example[.]com:8081,hxxp://b.example[.]org:8081,hxxps://c.example[.]net/x"),
 ])
 def test_defang_ioc(raw, expected):
     assert defang_ioc(raw) == expected

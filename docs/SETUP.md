@@ -1,5 +1,7 @@
 # CrowbarAF — Kurulum
 
+> English: [`INSTALL.md`](INSTALL.md)
+
 > Tam hat için dış araçlar gerekir. Hiçbiri kurulu değilse pipeline **çökmez**;
 > ilgili düğüm boş sonuç döner ve log'a yazar (kademeli bozulma).
 
@@ -63,6 +65,10 @@ git clone --depth 1 https://github.com/mandiant/capa-rules ~/.local/share/capa-r
 # YARA kural dizini (CROWBAR_YARA_RULES)
 mkdir -p ~/.local/share/crowbar/yara_rules
 # .yar / .yara dosyalarını buraya koy
+
+# Bu iki değişken ayarlanmazsa capa bulgu üretmez, YARA taraması atlanır
+export CAPA_RULES=~/.local/share/capa-rules
+export CROWBAR_YARA_RULES=~/.local/share/crowbar/yara_rules
 ```
 
 ## 5. Ortam değişkenleri

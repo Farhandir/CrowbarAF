@@ -5,7 +5,7 @@
 #   ./scripts/setup.sh --with-tools    # + capa/FLOSS/YARA/py-tlsh (pip tools)
 #
 # Ghidra, JDK, readelf and UPX are system tools and cannot be installed by pip;
-# scripts/check_tools.py prints what is missing (see docs/SETUP.md).
+# scripts/check_tools.py prints what is missing (see docs/INSTALL.md).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
