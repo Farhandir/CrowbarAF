@@ -101,11 +101,11 @@ def main(argv: list[str] | None = None) -> int:
     if missing_required:
         print("\nRequired missing: " + ", ".join(missing_required), file=sys.stderr)
         print("  pip install -r requirements.txt", file=sys.stderr)
-        print("  Ghidra/JDK/readelf/UPX installation: docs/SETUP.md", file=sys.stderr)
+        print("  Ghidra/JDK/readelf/UPX installation: docs/INSTALL.md", file=sys.stderr)
     if missing_optional:
         print("\nOptional missing: " + ", ".join(missing_optional))
         print("  pip install -r requirements-tools.txt (analysis tools)")
-        print("  Ghidra PyGhidra wheel: docs/SETUP.md §2")
+        print("  Ghidra PyGhidra wheel: docs/INSTALL.md (step 3)")
 
     if missing_required or (args.strict and missing_optional):
         return 1
