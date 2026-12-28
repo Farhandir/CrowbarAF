@@ -31,6 +31,8 @@ _BARE_RE = re.compile(
     r"^(?P<user>[^@\s/:]+@)?(?P<host>[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+)(?P<tail>[:/?#].*)?$",
     re.DOTALL,
 )
+# Separator between URLs joined in one string (e.g. a "url1,url2" C2 list)
+_URL_LIST_SEP_RE = re.compile(r"([,;|\s]+)(?=(?:https?|ftp)://)", re.IGNORECASE)
 # URLs and bare IPv4 addresses in free text
 _TEXT_URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s<>\"'`)\]]+", re.IGNORECASE)
 _TEXT_IPV4_RE = re.compile(r"(?<![\w.\[])(?:\d{1,3}\.){3}\d{1,3}(?![\w\]]|\.\d)")
@@ -66,6 +68,10 @@ def defang_ioc(ioc: str) -> str:
     """Defangs a single IoC value; unrecognized values are returned unchanged."""
     if not isinstance(ioc, str) or not ioc:
         return ioc
+
+    parts = _URL_LIST_SEP_RE.split(ioc)
+    if len(parts) > 1:
+        return "".join(defang_ioc(p) if i % 2 == 0 else p for i, p in enumerate(parts))
 
     m = _URL_RE.match(ioc)
     if m:
